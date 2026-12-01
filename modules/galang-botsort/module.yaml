@@ -2,7 +2,7 @@
 # dan durasi tiap ID. Dibungkus ke kontrak v1 (docs/kontrak-modul.md).
 id: galang-botsort
 name: BoT-SORT Pengunjung (Galang)
-version: 0.1.0
+version: 0.2.0
 api_version: "1.0"
 authors: ["Galang"]
 license: "AGPL-3.0"
@@ -23,6 +23,11 @@ params:
   lost_track_seconds: {type: float, default: 1.0, min: 0.1, max: 30, label: "Simpan track hilang (detik)"}
   grace_s:            {type: float, default: 2.0, min: 0,   max: 60, label: "Jeda sebelum kunjungan dianggap selesai (detik)"}
   min_visit_s:        {type: float, default: 1.0, min: 0,            label: "Durasi kunjungan minimum (detik)"}
+  min_seen_s:         {type: float, default: 2.0, min: 0,   max: 30, label: "Minimal terlihat sebelum dihitung pengunjung baru (detik)"}
+  reid:               {type: bool,  default: true,                    label: "Re-identifikasi pengunjung (kenali orang yang sama walau ID tracker berganti)"}
+  reid_threshold:     {type: float, default: 0.70, min: 0.3, max: 0.99, label: "Ambang kemiripan Re-ID (makin tinggi makin ketat)"}
+  reid_memory_s:      {type: float, default: 600, min: 10,  max: 86400, label: "Ingat pengunjung selama (detik)"}
+  reid_model:         {type: str,   default: "../../models/yolo26n-reid.onnx", label: "Model Re-ID"}
 
 metrics:
   - {key: people_count,     label: "Orang terlacak",   unit: "orang", agg: avg}

@@ -7,14 +7,25 @@ Perbedaan dengan skrip asli (karena kontrak modul):
 - Waktu memakai `ts` dari sumber video, bukan time.time(), supaya hasil bisa diulang.
 - Kotak & label digambar host dari `labels` (frame tidak boleh ditulis).
 - Laporan akhir (durasi tiap ID) dikirim sebagai event `kunjungan_selesai`.
+
+Tambahan (Des 2026) — mengatasi ID berganti-ganti (10 orang terhitung ±100 pengunjung):
+1. Pengunjung baru baru dihitung setelah track terlihat ≥ `min_seen_s` (track sekejap/kedip
+   tidak lagi jadi pengunjung).
+2. Re-identifikasi penampilan (`reid`): BoT-SORT memakai model Re-ID orang (yolo26n-reid) dan
+   track baru dicocokkan dengan galeri pengunjung yang terlihat ≤ `reid_memory_s` lalu. Bila
+   kemiripan kosinus ≥ `reid_threshold`, track itu dianggap pengunjung lama (ID pengunjung
+   tetap, durasi kunjungan disambung), bukan pengunjung baru.
+ID di overlay & event = ID PENGUNJUNG (stabil), bukan ID track tracker.
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 
 import numpy as np
 import supervision as sv
+import torch
 import yaml
 from ultralytics.engine.results import Boxes
 from ultralytics.trackers.basetrack import BaseTrack
@@ -24,6 +35,7 @@ from ultralytics.utils import IterableSimpleNamespace
 from aio_cctv.modules.api import AnalyticsModule, CameraContext, Event, Metric, ModuleResult
 
 _ID_LOCK = threading.Lock()
+log = logging.getLogger(__name__)
 
 
 class _CameraBotSort(BOTSORT):
@@ -68,12 +80,33 @@ class BotSortVisitorModule(AnalyticsModule):
             cfg = yaml.safe_load(fh)
         # track_buffer dalam FRAME → hitung dari FPS efektif (aturan kontrak §5.4)
         cfg["track_buffer"] = max(1, round((ctx.fps or 10) * p["lost_track_seconds"]))
-        cfg["with_reid"] = False                  # Re-ID butuh fitur model; tidak dipakai skrip asli
-        self.tracker = _CameraBotSort(IterableSimpleNamespace(**cfg))
+        cfg["with_reid"] = False
+        reid_path = os.path.normpath(os.path.join(ctx.module_dir, p["reid_model"]))
+        if p["reid"]:
+            if os.path.exists(reid_path):
+                cfg["with_reid"], cfg["model"] = True, reid_path
+                # indeks GPU eksplisit: onnxruntime menolak device_id kosong lalu jatuh ke CPU
+                if torch.cuda.is_available():
+                    cfg["device"] = "cuda:0"
+            else:
+                log.warning("model Re-ID %s tidak ada; Re-ID dimatikan", reid_path)
+        try:
+            self.tracker = _CameraBotSort(IterableSimpleNamespace(**cfg))
+        except Exception as e:  # noqa: BLE001 — onnxruntime tidak ada / GPU bermasalah
+            log.warning("Re-ID gagal dimuat (%s); lanjut tanpa Re-ID", e)
+            cfg["with_reid"] = False
+            self.tracker = _CameraBotSort(IterableSimpleNamespace(**cfg))
+        self.reid = bool(cfg["with_reid"])
         self.grace_s, self.min_visit_s = p["grace_s"], p["min_visit_s"]
+        self.min_seen_s = p["min_seen_s"]
+        self.reid_thr, self.reid_memory_s = p["reid_threshold"], p["reid_memory_s"]
         self.wh = ctx.frame_wh
-        self.unique: set[int] = set()             # id_unik di skrip asli
-        self.visits: dict[int, list[float]] = {}  # tid -> [masuk, terakhir terlihat]
+        self.unique: set[int] = set()             # ID pengunjung yang sudah dihitung
+        self.visits: dict[int, list[float]] = {}  # vid -> [masuk, terakhir terlihat]
+        self.tracks: dict[int, list] = {}         # tid -> [pertama, terakhir, vid | None]
+        self.gallery: dict[int, list] = {}        # vid -> [fitur ternormalisasi, terakhir]
+        self.next_vid = 1
+        self.reid_hits = 0                        # berapa kali track baru dikenali ulang
         self.heat = _heat(*ctx.frame_wh, self.CELL)
 
     def _track(self, frame, det: sv.Detections) -> sv.Detections:
@@ -96,26 +129,86 @@ class BotSortVisitorModule(AnalyticsModule):
         return Event("kunjungan_selesai", end, None, tid,
                      {"start": start, "end": end, "duration_s": end - start})
 
+    # ------------------------------------------------------------ Re-ID
+    def _features(self) -> dict[int, np.ndarray]:
+        """Fitur penampilan (EMA, ternormalisasi) tiap track aktif dari BoT-SORT."""
+        if not self.reid:
+            return {}
+        out = {}
+        for t in self.tracker.tracked_stracks:
+            f = getattr(t, "smooth_feat", None)
+            if f is not None and np.linalg.norm(f) > 0:
+                out[int(t.track_id)] = f / np.linalg.norm(f)
+        return out
+
+    def _match(self, feat: np.ndarray | None, busy: set[int], ts: float) -> int | None:
+        """Pengunjung di galeri yang paling mirip (dan sedang tidak dipakai track lain)."""
+        if feat is None:
+            return None
+        best, best_sim = None, self.reid_thr
+        for vid, (g, last) in self.gallery.items():
+            if vid in busy or ts - last > self.reid_memory_s:
+                continue
+            sim = float(np.dot(feat, g))
+            if sim >= best_sim:
+                best, best_sim = vid, sim
+        return best
+
+    def _remember(self, vid: int, feat: np.ndarray | None, ts: float) -> None:
+        if feat is None:
+            if vid in self.gallery:
+                self.gallery[vid][1] = ts
+            return
+        if vid in self.gallery:                   # rata-rata bergerak: tahan perubahan pose
+            g = 0.9 * self.gallery[vid][0] + 0.1 * feat
+            self.gallery[vid] = [g / np.linalg.norm(g), ts]
+        else:
+            self.gallery[vid] = [feat, ts]
+
+    # ------------------------------------------------------------ utama
     def process(self, frame, detections, ts: float) -> ModuleResult:
         tracks = self._track(frame, detections)
         events: list[Event] = []
         labels: dict[int, str] = {}
-        for tid in (tracks.tracker_id if len(tracks) else []):
-            tid = int(tid)
-            if tid not in self.unique:
-                self.unique.add(tid)
-                events.append(Event("pengunjung_baru", ts, None, tid, {}))
-            if tid in self.visits:
-                self.visits[tid][1] = ts
+        feats = self._features()
+        tids = [int(t) for t in (tracks.tracker_id if len(tracks) else [])]
+        busy = {st[2] for t, st in self.tracks.items()
+                if st[2] is not None and ts - st[1] <= self.grace_s and t not in tids}
+        busy |= {self.tracks[t][2] for t in tids if t in self.tracks and self.tracks[t][2]}
+        for tid in tids:
+            st = self.tracks.setdefault(tid, [ts, ts, None])
+            st[1] = ts
+            if st[2] is None and ts - st[0] >= self.min_seen_s:
+                vid = self._match(feats.get(tid), busy, ts) if self.reid else None
+                if vid is not None:               # orang lama dengan ID track baru
+                    self.reid_hits += 1
+                else:
+                    vid, self.next_vid = self.next_vid, self.next_vid + 1
+                    self.unique.add(vid)
+                    events.append(Event("pengunjung_baru", ts, None, vid, {}))
+                st[2] = vid
+                busy.add(vid)
+            vid = st[2]
+            if vid is None:                       # belum cukup lama terlihat
+                labels[tid] = f"ID: … | {ts - st[0]:.1f}s"
+                continue
+            self._remember(vid, feats.get(tid), ts)
+            if vid in self.visits:
+                self.visits[vid][1] = ts
             else:
-                self.visits[tid] = [ts, ts]
-            labels[tid] = f"ID: {tid} | {ts - self.visits[tid][0]:.1f}s"
+                self.visits[vid] = [st[0], ts]
+            labels[tid] = f"ID: {vid} | {ts - self.visits[vid][0]:.1f}s"
 
-        for tid, (start, last) in list(self.visits.items()):
-            if ts - last > self.grace_s:          # ID hilang lebih lama dari jeda → selesai
-                del self.visits[tid]
+        for tid, st in list(self.tracks.items()):  # track lama yang sudah tidak dipakai
+            if ts - st[1] > max(self.grace_s, 1.0) + 1.0:
+                del self.tracks[tid]
+        for vid in [v for v, (_, last) in self.gallery.items() if ts - last > self.reid_memory_s]:
+            del self.gallery[vid]
+        for vid, (start, last) in list(self.visits.items()):
+            if ts - last > self.grace_s:          # pengunjung hilang lebih lama dari jeda → selesai
+                del self.visits[vid]
                 if last - start >= self.min_visit_s:
-                    events.append(self._visit_event(tid, start, last))
+                    events.append(self._visit_event(vid, start, last))
 
         if len(tracks):
             pts = tracks.get_anchors_coordinates(sv.Position.BOTTOM_CENTER)

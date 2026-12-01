@@ -187,6 +187,10 @@ def infer_config(manifest, names: list[str], batch: int = ENGINE_BATCHES[-1]) ->
         "cluster-mode=2",                        # NMS
         "maintain-aspect-ratio=1",
         "symmetric-padding=1",
+        # pengecilan frame → 640 secara bilinear seperti Jalur A (cv2.INTER_LINEAR); bawaan
+        # nvinfer 0 = nearest-neighbor yang kasar dan menurunkan confidence objek kecil
+        "scaling-filter=1",
+        "scaling-compute-hw=1",                  # dikerjakan GPU (bukan VIC)
         "parse-bbox-func-name=NvDsInferParseYolo",
         "custom-lib-path=/aio/parser/libnvdsinfer_custom_impl_Yolo.so",
         "engine-create-func-name=NvDsInferYoloCudaEngineGet",

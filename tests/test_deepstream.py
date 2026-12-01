@@ -107,6 +107,7 @@ def test_infer_config_matches_manifest():
     names = ("person", "bicycle", "car")
     cfg = infer_config(m, names)
     assert "network-mode=2" in cfg                       # FP16
+    assert "scaling-filter=1" in cfg                     # bilinear, setara Jalur A
     assert "filter-out-class-ids=1;2" in cfg             # baseline: hanya person
     assert f"pre-cluster-threshold={m.model.conf}" in cfg
     assert f"nms-iou-threshold={m.model.iou}" in cfg
@@ -215,7 +216,7 @@ def test_live_activity_text_and_kpi_cards():
     assert kpi_items(s) == [("Orang terlacak", "3"), ("Total pengunjung", "35")]
 
 
-def test_zone_counts_use_feet_point_and_panel_text():
+def test_zone_counts_use_body_center_and_panel_text():
     from aio_cctv.annotate import Annotator
     from aio_cctv.gui.widgets.video_tile import zone_html
     from aio_cctv.modules.api import ModuleResult
@@ -227,7 +228,7 @@ def test_zone_counts_use_feet_point_and_panel_text():
                   color="#1E88E5")]
     profile = Profile(profile_id="p", source=SourceConfig(uri=""), zones=zones)
     ann = Annotator(profile, (100, 100), m)
-    # kaki orang ke-3 di kanan walau kotaknya melebar ke kiri
+    # orang ke-3: kotak melewati batas zona, tapi tengah badannya (x=60) di Meja2
     det = sv.Detections(xyxy=np.array([[5, 5, 20, 50], [10, 10, 30, 60], [30, 10, 90, 60]],
                                       np.float32), tracker_id=np.array([1, 2, 3]))
     assert ann.zone_counts(ModuleResult(tracks=det)) == [("Meja1", "#E53935", 2),

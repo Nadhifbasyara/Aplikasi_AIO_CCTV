@@ -173,3 +173,68 @@ def test_only_user_installed_modules_can_be_uninstalled(tmp_path):
         registry.uninstall(bundled, root)
     registry.uninstall(info, root)
     assert not info.path.exists() and (BUNDLED_MODULES_DIR / "baseline").exists()
+
+
+def _galang(monkeypatch, **params):
+    """Modul galang-botsort tanpa model deteksi; tracker diganti daftar ID buatan."""
+    import numpy as np
+    import supervision as sv
+
+    from aio_cctv.core.paths import BUNDLED_MODULES_DIR
+    from aio_cctv.modules.manifest import load_manifest
+    from aio_cctv.pipeline import Pipeline
+    from aio_cctv.zones.models import Profile, SourceConfig
+
+    m = load_manifest(BUNDLED_MODULES_DIR / "galang-botsort")
+    pipe = Pipeline(m, Profile(profile_id="p", source=SourceConfig(uri="")), (64, 48), 10,
+                    camera_id="uji", params={"reid": False, **params}, inference="deepstream")
+    mod = pipe.module.instance
+    state = {"ids": [], "feats": {}}
+
+    def fake_track(frame, det):
+        ids = state["ids"]
+        if not ids:
+            return sv.Detections.empty()
+        return sv.Detections(xyxy=np.tile(np.array([[1, 1, 10, 20]], np.float32), (len(ids), 1)),
+                             tracker_id=np.array(ids))
+
+    monkeypatch.setattr(mod, "_track", fake_track)
+    monkeypatch.setattr(mod, "_features", lambda: state["feats"])
+    img = np.zeros((48, 64, 3), np.uint8)
+
+    def step(ts, ids, feats=None):
+        state["ids"], state["feats"] = ids, feats or {}
+        res = pipe.step(img, ts, sv.Detections.empty())
+        return {x.key: x.value for x in res.metrics}["total_pengunjung"], res
+    return mod, step
+
+
+def test_galang_counts_visitor_only_after_min_seen(monkeypatch):
+    _mod, step = _galang(monkeypatch, min_seen_s=1.0)
+    for i in range(5):                                   # track kedip 0,4 dtk: bukan pengunjung
+        total, res = step(i * 0.1, [7])
+    assert total == 0 and "…" in res.labels[7]
+    for i in range(5, 12):
+        total, res = step(i * 0.1, [7])
+    assert total == 1 and res.labels[7].startswith("ID: 1 |")
+
+
+def test_galang_reid_reuses_visitor_for_new_track_id(monkeypatch):
+    import numpy as np
+    mod, step = _galang(monkeypatch, min_seen_s=0.5, grace_s=1.0, reid_threshold=0.7)
+    mod.reid = True
+    a, b = np.array([1.0, 0, 0]), np.array([0, 1.0, 0])
+    a2 = np.array([0.9, 0.1, 0]) / np.linalg.norm([0.9, 0.1, 0])
+    t = 0.0
+    for _ in range(8):                                   # orang A dengan track 1
+        total, _ = step(t, [1], {1: a})
+        t += 0.1
+    t += 3.0                                             # hilang, lalu muncul lagi sebagai track 5
+    for _ in range(8):
+        total, res = step(t, [5], {5: a2})
+        t += 0.1
+    assert total == 1 and mod.reid_hits == 1 and res.labels[5].startswith("ID: 1 |")
+    for _ in range(8):                                   # orang lain (B): pengunjung baru
+        total, res = step(t, [5, 9], {5: a2, 9: b})
+        t += 0.1
+    assert total == 2 and res.labels[9].startswith("ID: 2 |")

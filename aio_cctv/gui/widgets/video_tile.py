@@ -206,7 +206,7 @@ class VideoView(QLabel):
         self.kpi_lay.setContentsMargins(0, 0, 0, 0)
         self.kpi_lay.setSpacing(10)
         self.kpis: list[QLabel] = []
-        self.zone_box = QLabel(self)               # panel "Per Zona" (kanan bawah)
+        self.zone_box = QLabel(self)               # panel "Per Zona" (kanan bawah), tengah badan
         self.zone_box.setTextFormat(Qt.TextFormat.RichText)
         self.zone_box.hide()
         self._zones: list = []
