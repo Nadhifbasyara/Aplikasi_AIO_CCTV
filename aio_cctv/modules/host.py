@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 
 import numpy as np
@@ -11,6 +12,8 @@ from aio_cctv.modules.api import CameraContext, Event, ModuleResult, Region
 from aio_cctv.modules.manifest import ModuleManifest
 from aio_cctv.modules.registry import load_entrypoint
 from aio_cctv.zones.models import Profile
+
+log = logging.getLogger(__name__)
 
 MAX_EVENT_DATA = 2048        # byte JSON; mencegah modul menyelipkan citra/embedding (Fase 7 §3.7)
 
@@ -85,6 +88,31 @@ class ModuleRunner:
         if self.strict and (problems := validate_result(self.manifest, res)):
             raise ModuleError(self.manifest.id, "validasi hasil", ValueError("; ".join(problems)))
         return res
+
+    def suspend(self, ts: float) -> dict | None:
+        """Status modul untuk dilanjutkan; None bila tidak didukung/gagal (host lalu close())."""
+        fn = getattr(self.instance, "suspend", None)
+        if fn is None:
+            return None
+        try:
+            state = fn(ts)
+            if state is not None:
+                json.dumps(state)              # harus JSON murni (disimpan host ke berkas)
+            return state
+        except Exception:                      # gagal menyimpan ≠ gagal kamera: tutup biasa
+            log.exception("suspend() modul %s gagal; memakai close()", self.manifest.id)
+            return None
+
+    def resume(self, state: dict, gap_s: float) -> bool:
+        fn = getattr(self.instance, "resume", None)
+        if fn is None:
+            return False
+        try:
+            fn(state, gap_s)
+            return True
+        except Exception:                      # status lama rusak/beda versi: mulai dari nol
+            log.exception("resume() modul %s gagal; mulai dari nol", self.manifest.id)
+            return False
 
     def close(self, ts: float) -> list[Event]:
         try:

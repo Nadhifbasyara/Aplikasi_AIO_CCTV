@@ -1,45 +1,66 @@
-# Modul dari skrip run_trackebotsort.py (Galang): YOLO11m + BoT-SORT, hitung pengunjung unik
-# dan durasi tiap ID. Dibungkus ke kontrak v1 (docs/kontrak-modul.md).
+# Modul dari skrip run_trackerbytrack.py (Galang, Des 2026): YOLO11m + ByteTrack, pengunjung unik,
+# timer zona antre & meja, dan klasifikasi aktivitas per orang. Ditambah Re-ID, gerbang minimal
+# terlihat, durasi bersambung, dan pengenalan ulang dari posisi (bisa dimatikan). Dibungkus kontrak v1
+# (docs/kontrak-modul.md). ID modul dipertahankan "galang-botsort" agar kamera yang sudah
+# memakai modul Galang tetap tersambung.
 id: galang-botsort
-name: BoT-SORT Pengunjung (Galang)
-version: 0.2.0
-api_version: "1.0"
+name: Analitik Kafe — ByteTrack + Aktivitas (Galang)
+version: 1.4.0
+api_version: "1.1"
 authors: ["Galang"]
 license: "AGPL-3.0"
-entrypoint: analyzer:BotSortVisitorModule
+entrypoint: analyzer:CafeActivityModule
 
-model:                                  # sama dengan model.track(...) di skrip asli
+model:                                  # sama dengan det_model.track(...) di skrip asli
   weights: ../../models/yolo11m.pt
   task: detect
   imgsz: 640
-  conf: 0.3
-  iou: 0.5
+  conf: 0.45
+  iou: 0.55
   classes: [person]
 
 requirements:
   - ultralytics>=8.3
 
+regions:
+  - {role: antre, kind: zone, label: "Zona antre",        hint: "Lantai area antre/kasir (titik kaki orang)", multiple: true}
+  - {role: meja,  kind: zone, label: "Zona meja (dwell)", hint: "Area meja & kursi pelanggan", multiple: true}
+
 params:
-  lost_track_seconds: {type: float, default: 1.0, min: 0.1, max: 30, label: "Simpan track hilang (detik)"}
-  grace_s:            {type: float, default: 2.0, min: 0,   max: 60, label: "Jeda sebelum kunjungan dianggap selesai (detik)"}
-  min_visit_s:        {type: float, default: 1.0, min: 0,            label: "Durasi kunjungan minimum (detik)"}
-  min_seen_s:         {type: float, default: 2.0, min: 0,   max: 30, label: "Minimal terlihat sebelum dihitung pengunjung baru (detik)"}
-  reid:               {type: bool,  default: true,                    label: "Re-identifikasi pengunjung (kenali orang yang sama walau ID tracker berganti)"}
-  reid_threshold:     {type: float, default: 0.70, min: 0.3, max: 0.99, label: "Ambang kemiripan Re-ID (makin tinggi makin ketat)"}
-  reid_memory_s:      {type: float, default: 600, min: 10,  max: 86400, label: "Ingat pengunjung selama (detik)"}
-  reid_model:         {type: str,   default: "../../models/yolo26n-reid.onnx", label: "Model Re-ID"}
+  min_box_h:           {type: int,   default: 50,   min: 0,   max: 1000, label: "Abaikan kotak lebih pendek dari (piksel)"}
+  min_frames:          {type: int,   default: 10,   min: 0,   max: 300,  label: "ID dihitung pengunjung setelah terlihat lebih dari (frame)"}
+  cls_interval_frames: {type: int,   default: 5,    min: 1,   max: 100,  label: "Klasifikasi aktivitas tiap (frame)"}
+  cls_conf:            {type: float, default: 0.65, min: 0,   max: 1,    label: "Confidence minimal aktivitas selain 'diam'"}
+  cls_buffer:          {type: int,   default: 20,   min: 1,   max: 200,  label: "Jumlah sampel voting aktivitas per ID"}
+  cls_model:           {type: str,   default: "weights/aktivitas_kafe_best.pt", label: "Model klasifikasi aktivitas"}
+  tracker_cfg:         {type: str,   default: "custom_bytetrack.yaml",          label: "Konfigurasi ByteTrack"}
+  # tambahan di atas skrip Galang — mengatasi ID berganti saat orang tertutup
+  min_seen_s:          {type: float, default: 2.0,  min: 0,   max: 30,   label: "Minimal terlihat sebelum dihitung pengunjung baru (detik)"}
+  reid:                {type: bool,  default: true,                       label: "Re-identifikasi pengunjung (kenali orang yang sama walau ID tracker berganti)"}
+  reid_threshold:      {type: float, default: 0.70, min: 0.3, max: 0.99,  label: "Ambang kemiripan Re-ID (makin tinggi makin ketat)"}
+  reid_memory_s:       {type: float, default: 600,  min: 10,  max: 86400, label: "Ingat pengunjung selama (detik)"}
+  reid_model:          {type: str,   default: "../../models/yolo26n-reid.onnx", label: "Model Re-ID"}
+  pos_match:           {type: bool,  default: true,                       label: "Kenali ulang dari posisi (orang yang muncul lagi di tempat yang sama, mis. duduk)"}
+  restart_memory_s:    {type: float, default: 600,  min: 0,   max: 86400, label: "Lanjutkan pengunjung bila aplikasi/kamera dibuka lagi dalam (detik)"}
+  resume_s:            {type: float, default: 60,   min: 0,   max: 3600,  label: "Sambung timer bila orang yang sama terlihat lagi dalam (detik)"}
 
 metrics:
   - {key: people_count,     label: "Orang terlacak",   unit: "orang", agg: avg}
   - {key: total_pengunjung, label: "Total pengunjung", unit: "orang", agg: last}
+  - {key: orang_antre,      label: "Orang di zona antre", unit: "orang", agg: avg}
+  - {key: orang_meja,       label: "Orang di zona meja",  unit: "orang", agg: avg}
 
 events:
-  - {type: pengunjung_baru,    label: "Pengunjung baru (ID baru)", fields: {}}
-  - {type: kunjungan_selesai,  label: "Kunjungan selesai", fields: {start: float, end: float, duration_s: float}}
+  - {type: pengunjung_baru,   label: "Pengunjung baru (ID valid)", fields: {}}
+  - type: kunjungan_selesai
+    label: "Kunjungan selesai (laporan per ID)"
+    fields: {antre_s: float, meja_s: float, diam_s: float, makan_s: float, minum_s: float,
+             telepon_s: float, menulis_laptop_s: float, aktivitas_utama: str}
 
 dashboard:
-  - {type: kpi,         metric: total_pengunjung}
+  - {type: kpi,         event: pengunjung_baru, title: "Total pengunjung"}
   - {type: timeseries,  metric: people_count, title: "Orang terlacak"}
   - {type: hourly,      event: pengunjung_baru, title: "Pengunjung per jam"}
-  - {type: event_stats, event: kunjungan_selesai, field: duration_s, title: "Lama kunjungan"}
+  - {type: event_stats, event: kunjungan_selesai, field: antre_s, title: "Lama antre"}
+  - {type: event_stats, event: kunjungan_selesai, field: meja_s,  title: "Lama di meja"}
   - {type: heatmap}

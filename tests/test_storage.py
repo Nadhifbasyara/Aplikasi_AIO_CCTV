@@ -255,3 +255,59 @@ def test_event_field_stats_for_dwell_durations(writer):
     assert [fmt_seconds(s) for s in (48, 125, 3725)] == ["48 dtk", "2 mnt 05 dtk", "1 jam 02 mnt"]
     generic = field_stats({"": [1.0, 2.0, 7.0]}, "skor")              # bukan detik: 6 kelas rata
     assert not generic["seconds"] and len(generic["bins"]) == 6 and sum(generic["counts"]) == 3
+
+
+def test_heat_of_same_hour_is_added_across_camera_restarts(writer):
+    """Kamera dijalankan ulang di jam yang sama: heatmap sesi lama tidak boleh tertimpa."""
+    for start in (0, 100):                                # dua sesi, modul baru mulai dari 0
+        ag = Aggregator("c1", "m", writer)
+        grid = np.zeros((2, 2), np.float32)
+        for i in range(30):
+            grid[0, 0] += 1
+            ag.consume(res(heat=grid), float(i), T0 + start + i)
+        ag.flush()
+        writer.flush()
+    assert q.heat_sum(writer.db_path, "c1", "m", T0, T0 + 3599)[0, 0] == 60
+
+
+def test_module_state_store_roundtrip(tmp_path):
+    from aio_cctv.modules import state_store as ss
+    ss.save("cam/1", "mod", "1.0", {"a": [1, 2]}, base=tmp_path, now=1000.0)
+    assert ss.load("cam/1", "mod", "2.0", base=tmp_path, now=1010.0) is None   # versi beda
+    assert not any(tmp_path.iterdir())                    # berkas dipakai sekali
+    ss.save("cam/1", "mod", "1.0", {"a": [1, 2]}, base=tmp_path, now=1000.0)
+    assert ss.load("cam/1", "mod", "1.0", base=tmp_path, now=1010.0) == ({"a": [1, 2]}, 10.0)
+    assert ss.load("cam/1", "mod", "1.0", base=tmp_path) is None
+
+
+def test_duration_stats_ignore_zero_seconds():
+    """meja_s = 0 (tamu tidak pernah duduk) tidak ikut sebaran & rata-rata lama di meja."""
+    from aio_cctv.storage.dashboard_data import field_stats
+    st = field_stats({"": [0.0, 0.0, 0.0, 5.0, 45.0, 120.0]}, "meja_s")
+    assert st["counts"] == [1, 0, 1, 1, 0, 0]
+    assert st["regions"][""]["n"] == 3 and st["regions"][""]["avg"] == 170 / 3
+    assert field_stats({"": [0.0, 0.0]}, "meja_s")["regions"] == {}
+    assert field_stats({"": [0.0, 2.0]}, "jumlah")["regions"][""]["n"] == 2   # bukan durasi
+
+
+def test_kpi_event_count_is_per_range(writer):
+    """KPI {type: kpi, event: …} = jumlah event pada rentang (hari ini mulai dari 0)."""
+    from aio_cctv.modules.api import Event
+    from aio_cctv.storage.dashboard_data import load_dashboard
+
+    class M:                                              # manifest minimal
+        id, metrics, events = "m", [], []
+
+        def metric(self, key):
+            return None
+
+    ag = Aggregator("c1", "m", writer)
+    for day in (0, 1):                                    # 3 kemarin, 3 hari ini
+        for i in range(3):
+            ag.events([Event("pengunjung_baru", 0.0, None, i, {})], 0.0,
+                      T0 - 86400 + day * 86400 + i)
+    writer.flush()
+    w = {"type": "kpi", "event": "pengunjung_baru", "title": "Total pengunjung"}
+    today = load_dashboard(writer.db_path, "c1", M(), [w], T0 - 3600, T0 + 86399)
+    week = load_dashboard(writer.db_path, "c1", M(), [w], T0 - 7 * 86400, T0 + 86399)
+    assert today[0]["count"] == 3 and week[0]["count"] == 6

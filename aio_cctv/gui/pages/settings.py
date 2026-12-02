@@ -154,23 +154,6 @@ class SettingsPage(QWidget):
                                        "aplikasi dibuka. Video tidak pernah disimpan.")
         self.chk_tray = _switch("Tampilkan notifikasi alert di tray sistem")
 
-        self.chk_web = _switch("Aktifkan dashboard web lokal")
-        self.spin_port = QSpinBox()
-        self.spin_port.setRange(1024, 65535)
-        self.spin_port.setMinimumWidth(110)
-        self.chk_lan = _switch("Izinkan akses dari HP/PC lain di jaringan lokal (wajib login)")
-        self.chk_lan.setToolTip("Mati = hanya bisa dibuka dari PC ini (127.0.0.1). Jangan "
-                                "port-forward ke internet.")
-        self.btn_web_pw = QPushButton(icon("key", theme.TEXT), " Atur Kata Sandi…")
-        self.btn_web_pw.clicked.connect(self._set_web_password)
-        self.btn_web_open = QPushButton(icon("external", "#FFFFFF"), " Buka di Browser")
-        self.btn_web_open.setObjectName("primary")
-        self.btn_web_open.clicked.connect(self._open_web)
-        self.lbl_web = QLabel()
-        self.lbl_web.setWordWrap(True)
-        self.lbl_web.setOpenExternalLinks(True)
-        self.lbl_web.setTextFormat(Qt.TextFormat.RichText)
-
         self.chk_shared = _switch("Satu model bersama untuk semua kamera (batching)")
         self.chk_shared.setToolTip("Kamera yang memakai modul sama berbagi satu model YOLO dan "
                                    "dideteksi bersama dalam satu batch. Hemat VRAM dan menaikkan "
@@ -217,14 +200,6 @@ class SettingsPage(QWidget):
                    "Event, metrik, dan alert yang lebih lama dihapus otomatis. Video tidak "
                    "pernah disimpan."),
             _field("Notifikasi Sistem", self.chk_tray)])
-        port = QHBoxLayout()
-        port.setSpacing(8)
-        port.addWidget(self.spin_port)
-        port.addWidget(self.btn_web_pw)
-        port.addWidget(self.btn_web_open)
-        port.addStretch()
-        web = _card("Akses Dashboard Web", "globe", [
-            self.chk_web, _field("Port Akses", port), self.chk_lan, self.lbl_web])
         lanjutan = _card("Backend & Batch Deteksi", "module", [
             _field("Backend Deteksi", self.cbo_backend,
                    "DeepStream memakai decoder & TensorRT di GPU; bila tidak tersedia kamera "
@@ -254,10 +229,9 @@ class SettingsPage(QWidget):
         body.addWidget(_Row(sumber, inferensi))
         body.addSpacing(8)
         body.addWidget(_Row(self._column("Data & Privasi", privasi),
-                            self._column("Dashboard Web (Localhost)", web)))
+                            self._column("Analitik & AI (Lanjutan)", lanjutan)))
         body.addSpacing(8)
-        body.addWidget(_Row(self._column("Analitik & AI (Lanjutan)", lanjutan),
-                            self._column("Optimasi Kamera", optim)))
+        body.addWidget(self._column("Optimasi Kamera", optim))
         body.addStretch()
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -269,7 +243,7 @@ class SettingsPage(QWidget):
         self.btn_save.setObjectName("primary")
         self.btn_reset = QPushButton(icon("undo", theme.BAD), " Kembalikan Default")
         self.btn_reset.setObjectName("danger")
-        for b in (self.btn_save, self.btn_reset, self.btn_web_pw, self.btn_web_open):
+        for b in (self.btn_save, self.btn_reset):
             b.setIconSize(QSize(16, 16))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_save.setMinimumHeight(34)
@@ -328,10 +302,6 @@ class SettingsPage(QWidget):
         self.chk_blur.setChecked(s["blur"])
         self.spin_retention.setValue(s["retention_days"])
         self.chk_tray.setChecked(s["tray_notify"])
-        self.chk_web.setChecked(s["web_enabled"])
-        self.spin_port.setValue(s["web_port"])
-        self.chk_lan.setChecked(s["web_lan"])
-        self._show_web_status()
         self.cbo_lang.setCurrentIndex(max(0, self.cbo_lang.findData(s["language"])))
         self.chk_shared.setChecked(s["inference"] == "shared")
         self.spin_batch.setValue(s["max_batch"])
@@ -354,9 +324,6 @@ class SettingsPage(QWidget):
             "blur": self.chk_blur.isChecked(),
             "retention_days": self.spin_retention.value(),
             "tray_notify": self.chk_tray.isChecked(),
-            "web_enabled": self.chk_web.isChecked(),
-            "web_port": self.spin_port.value(),
-            "web_lan": self.chk_lan.isChecked(),
             "language": self.cbo_lang.currentData(),
             "inference": "shared" if self.chk_shared.isChecked() else "per_camera",
             "max_batch": self.spin_batch.value(),
@@ -364,62 +331,7 @@ class SettingsPage(QWidget):
             "backend": self.cbo_backend.currentData(),
         }
 
-    # ------------------------------------------------------------ dashboard web
-    def _show_web_status(self) -> None:
-        from aio_cctv.web.server import lan_addresses
-
-        web = getattr(self.camera_manager, "web", None)
-        if web is None:
-            err = getattr(self.camera_manager, "web_error", "")
-            self.lbl_web.setText(f"<span style='color:{theme.MUTED}'>Status:</span> "
-                                 f"Tidak berjalan{': ' + err if err else ''}.")
-            return
-        lan = ", ".join(f"<a href='http://{ip}:{web.port}'>http://{ip}:{web.port}</a>"
-                        for ip in lan_addresses()) if web.allow_lan \
-            else "Tidak Aktif (hanya di PC ini)"
-        self.lbl_web.setText(f"Berjalan di: <a href='{web.url}'>{web.url}</a><br>"
-                             f"Akses LAN: {lan}")
-
-    def _open_web(self) -> None:
-        from PyQt6.QtCore import QUrl
-        from PyQt6.QtGui import QDesktopServices
-
-        QDesktopServices.openUrl(QUrl(f"http://localhost:{self.spin_port.value()}"))
-
-    def _set_web_password(self) -> bool:
-        from PyQt6.QtWidgets import QInputDialog, QLineEdit
-
-        from aio_cctv.web.auth import set_web_password
-
-        pw, ok = QInputDialog.getText(self, "Kata sandi dashboard web",
-                                      "Kata sandi baru (min. 8 karakter):", QLineEdit.EchoMode.Password)
-        if not ok:
-            return False
-        if len(pw) < 8:
-            QMessageBox.warning(self, "Kata sandi", "Minimal 8 karakter.")
-            return False
-        again, ok = QInputDialog.getText(self, "Kata sandi dashboard web", "Ulangi kata sandi:",
-                                         QLineEdit.EchoMode.Password)
-        if not ok or again != pw:
-            QMessageBox.warning(self, "Kata sandi", "Kata sandi tidak sama.")
-            return False
-        try:
-            set_web_password(pw)                   # hanya hash yang disimpan, di OS keyring
-        except Exception as e:
-            QMessageBox.warning(self, "Kata sandi", f"Gagal menyimpan ke keyring: {e}")
-            return False
-        QMessageBox.information(self, "Kata sandi", "Kata sandi tersimpan. Berlaku setelah "
-                                "pengaturan disimpan.")
-        return True
-
     def save(self) -> None:
-        from aio_cctv.web.auth import web_password_hash
-
-        if self.chk_lan.isChecked() and self.chk_web.isChecked() and not web_password_hash():
-            QMessageBox.information(self, "Akses LAN", "Akses dari jaringan lokal butuh kata "
-                                    "sandi. Atur kata sandi dulu.")
-            if not self._set_web_password():
-                return
         s = qsettings()
         for key, value in self.values().items():
             s.setValue(key, value)
@@ -434,7 +346,6 @@ class SettingsPage(QWidget):
             note = f" {len(running)} kamera dijalankan ulang agar pengaturan baru dipakai."
         self.lbl_status.setStyleSheet(f"color:{theme.OK};")
         self.lbl_status.setText(f"Pengaturan tersimpan.{note}")
-        self._show_web_status()
 
     def reset(self) -> None:
         if QMessageBox.question(

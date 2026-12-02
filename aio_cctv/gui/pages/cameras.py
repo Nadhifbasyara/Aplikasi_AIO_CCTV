@@ -218,7 +218,7 @@ class CameraCard(QFrame):
         nl2.addStretch()
 
         # Status & Aktif
-        err = mgr.web_state.camera(cam.id).error if mgr.web_state.camera(cam.id) else ""
+        err = mgr.errors.get(cam.id, "")
         if running and not err:
             color, text = theme.OK, "Berjalan"
         elif err:

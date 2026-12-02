@@ -9,6 +9,7 @@ heatmap di atas citra kamera, tabel event).
 """
 from __future__ import annotations
 
+import math
 import time
 from datetime import datetime
 
@@ -99,6 +100,20 @@ def _plot(time_axis: bool = True) -> pg.PlotWidget:
     p.setMenuEnabled(False)
     p.getViewBox().setLimits(yMin=0)            # jumlah/metrik tidak pernah negatif
     return p
+
+
+def count_ticks(top: float, max_ticks: int = 10) -> list[int]:
+    """Tick sumbu jumlah (orang/kejadian): kelipatan 5, paling banyak ±max_ticks garis.
+    Mis. maks 36 → 0, 5, …, 40; maks 80 → 0, 10, …, 80."""
+    step = 5 * max(1, math.ceil(top / (5 * max_ticks)))
+    last = max(step, math.ceil(top / step) * step)
+    return list(range(0, last + 1, step))
+
+
+def _count_axis(p: pg.PlotWidget, values) -> None:
+    ticks = count_ticks(max(values, default=0))
+    p.getAxis("left").setTicks([[(v, str(v)) for v in ticks]])
+    p.setYRange(0, ticks[-1], padding=0.03)
 
 
 def _fmt_pct(x: float) -> str:
@@ -300,7 +315,9 @@ class DashboardPage(QWidget):
         kpis: list[QWidget] = []
         for d in data:
             kind = d["spec"].get("type")
-            if kind == "kpi":
+            if kind == "kpi" and "count" in d:
+                kpis.append(self._kpi_event_count(d, labels))
+            elif kind == "kpi":
                 kpis.append(self._kpi_metric(d, manifest, names))
             elif kind == "event_stats":
                 kpis.append(self._kpi_event_stats(d, manifest, names))
@@ -403,6 +420,18 @@ class DashboardPage(QWidget):
         self._kpi_labels[(spec.key, reg)] = (big, unit)
         return card
 
+    def _kpi_event_count(self, d: dict, labels: dict) -> QWidget:
+        """KPI jumlah event pada rentang terpilih (mis. pengunjung hari ini): dihitung dari
+        database, jadi mulai dari 0 tiap hari dan sama dengan total grafik per jam."""
+        w = d["spec"]
+        label = labels.get(w["event"], w["event"])
+        rng = self.cbo_range.currentText().lower()
+        card, _ = self._kpi_card(w.get("title") or label, f"{d['count']:,}".replace(",", "."),
+                                 f"jumlah '{label}' · {rng}",
+                                 f"Banyaknya event '{label}' pada rentang terpilih; diperbarui "
+                                 "tiap 15 detik saat kamera berjalan.")
+        return card
+
     def _kpi_event_stats(self, d: dict, manifest, names: dict) -> QWidget:
         w = d["spec"]
         ev = {e.type: e for e in manifest.events}.get(w.get("event"))
@@ -490,6 +519,7 @@ class DashboardPage(QWidget):
             p.addItem(pg.BarGraphItem(x=list(range(len(d["counts"]))), height=d["counts"],
                                       width=0.8, brush=DIST_COLOR, pen=None))
             p.getAxis("bottom").setTicks([list(enumerate(d["bins"]))])
+            _count_axis(p, d["counts"])
             lay.addWidget(p)
             self._chart_widgets.append(p)
             return card
@@ -502,6 +532,7 @@ class DashboardPage(QWidget):
             p.addItem(pg.BarGraphItem(x=list(range(24)), height=bars, width=0.7,
                                       brush=HOUR_COLOR, pen=None))
             p.getAxis("bottom").setTicks([[(h, f"{h:02d}") for h in range(0, 24, 2)]])
+            _count_axis(p, bars)
             lay.addWidget(p)
             self._chart_widgets.append(p)
             return card

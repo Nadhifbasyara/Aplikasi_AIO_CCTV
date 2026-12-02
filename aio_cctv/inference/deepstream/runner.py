@@ -63,7 +63,11 @@ class MuxStamp(BatchMetadataOperator):
                 cam.window.pop(0)
             h = cam.slot.header
             h["frames_total"] = int(h["frames_total"]) + 1   # uint64 + int → float64 di numpy
-            h["fps"] = len(cam.window) / 2.0
+            # FPS dari rentang waktu nyata jendela; sebelum ±1,5 dtk terkumpul dilaporkan 0
+            # (= belum diketahui). Dulu len/2.0 memberi ±0,5–1 FPS di detik pertama, dan modul
+            # yang dibuat saat itu mengira kamera 1 FPS (timer ×10, buffer track 1 frame).
+            span = cam.window[-1] - cam.window[0]
+            h["fps"] = (len(cam.window) - 1) / span if span >= 1.5 else 0.0
             h["conn"] = shm.STREAMING
             h["src_width"], h["src_height"] = fm.source_width, fm.source_height
         if len(self.stamps) > 4096:                  # frame yang dibuang sebelum sampai sink

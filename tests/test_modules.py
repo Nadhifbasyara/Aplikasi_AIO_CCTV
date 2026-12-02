@@ -175,66 +175,253 @@ def test_only_user_installed_modules_can_be_uninstalled(tmp_path):
     assert not info.path.exists() and (BUNDLED_MODULES_DIR / "baseline").exists()
 
 
-def _galang(monkeypatch, **params):
-    """Modul galang-botsort tanpa model deteksi; tracker diganti daftar ID buatan."""
+def _galang(monkeypatch, zones=(), fps=10, **params):
+    """Modul Galang (analitik kafe) tanpa model deteksi; tracker & klasifikasi diganti buatan.
+
+    Frame 200×100, FPS efektif 10 (dt 0,1 dtk). step(ts, {tid: xyxy}, {tid: (label, conf)})."""
     import numpy as np
     import supervision as sv
 
     from aio_cctv.core.paths import BUNDLED_MODULES_DIR
     from aio_cctv.modules.manifest import load_manifest
     from aio_cctv.pipeline import Pipeline
-    from aio_cctv.zones.models import Profile, SourceConfig
+    from aio_cctv.zones.models import Profile, SourceConfig, Zone
 
     m = load_manifest(BUNDLED_MODULES_DIR / "galang-botsort")
-    pipe = Pipeline(m, Profile(profile_id="p", source=SourceConfig(uri="")), (64, 48), 10,
-                    camera_id="uji", params={"reid": False, **params}, inference="deepstream")
+    prof = Profile(profile_id="p", source=SourceConfig(uri=""),
+                   zones=[Zone(id=f"z{i}", name=role, role=role, polygon=poly)
+                          for i, (role, poly) in enumerate(zones)])
+    pipe = Pipeline(m, prof, (200, 100), fps, camera_id="uji",
+                    params={"reid": False, "pos_match": False, **params}, inference="deepstream")
     mod = pipe.module.instance
-    state = {"ids": [], "feats": {}}
+    state = {"boxes": {}, "cls": {}, "feats": {}}
 
     def fake_track(frame, det):
-        ids = state["ids"]
-        if not ids:
+        if not state["boxes"]:
             return sv.Detections.empty()
-        return sv.Detections(xyxy=np.tile(np.array([[1, 1, 10, 20]], np.float32), (len(ids), 1)),
-                             tracker_id=np.array(ids))
+        return sv.Detections(xyxy=np.array(list(state["boxes"].values()), np.float32),
+                             tracker_id=np.array(list(state["boxes"])))
 
     monkeypatch.setattr(mod, "_track", fake_track)
-    monkeypatch.setattr(mod, "_features", lambda: state["feats"])
-    img = np.zeros((48, 64, 3), np.uint8)
+    mod.cls_model = object()                             # aktifkan jalur klasifikasi
+    calls = []
 
-    def step(ts, ids, feats=None):
-        state["ids"], state["feats"] = ids, feats or {}
+    def fake_classify(crops):
+        calls.append(len(crops))
+        tids = [t for t in state["boxes"] if state["boxes"][t][3] - state["boxes"][t][1]
+                >= mod.min_box_h]
+        return [state["cls"].get(t, ("diam", 0.9)) for t in tids]
+
+    monkeypatch.setattr(mod, "_classify", fake_classify)
+    monkeypatch.setattr(mod, "_embed", lambda frame, boxes: {t: state["feats"][t] for t in boxes
+                                                            if t in state["feats"]})
+    img = np.zeros((100, 200, 3), np.uint8)
+    events = []
+
+    def step(ts, boxes, cls=None, feats=None):
+        state["boxes"], state["cls"], state["feats"] = boxes, cls or {}, feats or {}
         res = pipe.step(img, ts, sv.Detections.empty())
-        return {x.key: x.value for x in res.metrics}["total_pengunjung"], res
-    return mod, step
+        events.extend(res.events)
+        return {x.key: x.value for x in res.metrics}, res
+    return mod, step, events, calls
 
 
-def test_galang_counts_visitor_only_after_min_seen(monkeypatch):
-    _mod, step = _galang(monkeypatch, min_seen_s=1.0)
-    for i in range(5):                                   # track kedip 0,4 dtk: bukan pengunjung
-        total, res = step(i * 0.1, [7])
-    assert total == 0 and "…" in res.labels[7]
-    for i in range(5, 12):
-        total, res = step(i * 0.1, [7])
-    assert total == 1 and res.labels[7].startswith("ID: 1 |")
+BIG = [10, 10, 30, 70]                                   # tinggi 60 px (≥ 50)
 
 
-def test_galang_reid_reuses_visitor_for_new_track_id(monkeypatch):
-    import numpy as np
-    mod, step = _galang(monkeypatch, min_seen_s=0.5, grace_s=1.0, reid_threshold=0.7)
-    mod.reid = True
-    a, b = np.array([1.0, 0, 0]), np.array([0, 1.0, 0])
-    a2 = np.array([0.9, 0.1, 0]) / np.linalg.norm([0.9, 0.1, 0])
+def test_galang_unique_after_min_frames_and_ignores_small_boxes(monkeypatch):
+    _mod, step, events, _ = _galang(monkeypatch, min_seen_s=0)
+    for i in range(10):                                  # tepat 10 frame: belum dihitung
+        met, res = step(i * 0.1, {1: BIG, 2: [50, 10, 60, 40]})   # ID 2 tinggi 30 px
+    assert met["total_pengunjung"] == 0 and met["people_count"] == 1
+    assert 2 not in res.labels and list(res.tracks.tracker_id) == [1]
+    met, _ = step(1.0, {1: BIG})                         # frame ke-11 → pengunjung unik
+    assert met["total_pengunjung"] == 1
+    assert [e.track_id for e in events if e.type == "pengunjung_baru"] == [1]
+
+
+def test_galang_queue_and_dwell_timers_use_foot_point(monkeypatch):
+    zones = [("antre", [(0.0, 0.5), (0.25, 0.5), (0.25, 1.0), (0.0, 1.0)]),   # x 0..50, y 50..100
+             ("meja", [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)])]       # x 100..200
+    _mod, step, _, _ = _galang(monkeypatch, zones=zones)
+    for i in range(20):                                  # kaki (20, 70) di zona antre
+        met, res = step(i * 0.1, {1: BIG, 2: [130, 10, 150, 70]})
+    assert res.labels[1].endswith("Q:2.0s D:0.0s")
+    assert res.labels[2].endswith("Q:0.0s D:2.0s")
+    assert met["orang_antre"] == 1 and met["orang_meja"] == 1
+
+
+def test_galang_activity_vote_and_confidence_gate(monkeypatch):
+    _mod, step, _, calls = _galang(monkeypatch, cls_interval_frames=5, cls_buffer=3, min_seen_s=0)
     t = 0.0
-    for _ in range(8):                                   # orang A dengan track 1
-        total, _ = step(t, [1], {1: a})
+    for i in range(1, 11):                               # frame 5 & 10: makan yakin
+        _, res = step(t, {1: BIG}, {1: ("makan", 0.9)})
         t += 0.1
-    t += 3.0                                             # hilang, lalu muncul lagi sebagai track 5
-    for _ in range(8):
-        total, res = step(t, [5], {5: a2})
+    assert calls == [1, 1] and "| makan (" in res.labels[1]
+    for i in range(11, 21):                              # frame 15 & 20: telepon tak yakin
+        _, res = step(t, {1: BIG}, {1: ("telepon", 0.5)})
         t += 0.1
-    assert total == 1 and mod.reid_hits == 1 and res.labels[5].startswith("ID: 1 |")
-    for _ in range(8):                                   # orang lain (B): pengunjung baru
-        total, res = step(t, [5, 9], {5: a2, 9: b})
+    # buffer [makan, diam, diam] → mayoritas diam
+    assert res.labels[1].startswith("ID:1 | diam")
+
+
+def test_galang_report_event_when_id_lost_and_on_close(monkeypatch):
+    zones = [("meja", [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])]
+    mod, step, events, _ = _galang(monkeypatch, zones=zones)
+    t = 0.0
+    for _ in range(30):
+        step(t, {1: BIG, 2: [100, 10, 120, 70]}, {1: ("makan", 0.9), 2: ("minum", 0.9)})
         t += 0.1
-    assert total == 2 and res.labels[9].startswith("ID: 2 |")
+    for _ in range(int((mod.lost_s + 0.5) / 0.1)):       # ID 1 hilang, ID 2 tetap
+        step(t, {2: [100, 10, 120, 70]}, {2: ("minum", 0.9)})
+        t += 0.1
+    done = [e for e in events if e.type == "kunjungan_selesai"]
+    assert [e.track_id for e in done] == [1]
+    assert done[0].data["meja_s"] == 3.0 and done[0].data["aktivitas_utama"] == "makan"
+    last = mod.close(t)
+    assert [e.track_id for e in last] == [2] and last[0].data["minum_s"] > 3.0
+
+
+def test_galang_min_seen_gate(monkeypatch):
+    _mod, step, _, _ = _galang(monkeypatch, min_seen_s=2.0)
+    for i in range(15):                                  # > 10 frame tapi baru 1,4 dtk
+        met, res = step(i * 0.1, {1: BIG})
+    assert met["total_pengunjung"] == 0 and res.labels[1].startswith("ID:… |")
+    for i in range(15, 22):
+        met, res = step(i * 0.1, {1: BIG})
+    assert met["total_pengunjung"] == 1 and res.labels[1].startswith("ID:1 |")
+
+
+def _visit_then_hide(monkeypatch, hide_s, resume_s=60.0, **params):
+    """Orang A (ID tracker 1) di zona meja 5 dtk sambil makan, lalu hilang hide_s detik."""
+    import numpy as np
+    zones = [("meja", [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])]
+    mod, step, events, _ = _galang(monkeypatch, zones=zones, min_seen_s=1.0, **params)
+    mod.reid, mod.resume_s = True, resume_s
+    a = np.array([1.0, 0, 0])
+    t = 0.0
+    while t < 4.95:
+        step(t, {1: BIG}, {1: ("makan", 0.9)}, {1: a})
+        t += 0.1
+    for _ in range(int(hide_s / 0.1)):
+        step(t, {}, {})
+        t += 0.1
+    return mod, step, events, t
+
+
+def test_galang_reid_continues_all_timers(monkeypatch):
+    """Tertutup 10 dtk, kembali sebagai track 7 → ID 1, timer meja & makan lanjut, bukan baru."""
+    import numpy as np
+    mod, step, events, t = _visit_then_hide(monkeypatch, 10.0)
+    a2 = np.array([0.9, 0.1, 0]) / np.linalg.norm([0.9, 0.1, 0])
+    met, res = step(t, {7: BIG}, {7: ("makan", 0.9)}, {7: a2})   # frame PERTAMA track 7
+    assert res.labels[7].startswith("ID:1 | makan") and mod.reid_hits == 1
+    assert res.labels[7].endswith("D:5.1s")                       # 5,0 dtk + frame ini
+    assert met["total_pengunjung"] == 1
+    assert not [e for e in events if e.type == "kunjungan_selesai"]
+
+
+def test_galang_position_match_seated_person(monkeypatch):
+    """Penampilan cuma mirip 0,55 (< ambang) tapi duduk lagi di tempat yang sama → ID 1."""
+    import numpy as np
+    mod, step, _, t = _visit_then_hide(monkeypatch, 6.0, pos_match=True)
+    weak = np.array([0.55, np.sqrt(1 - 0.55**2), 0])
+    for _ in range(12):
+        met, res = step(t, {7: [11, 11, 31, 71]}, {7: ("makan", 0.9)}, {7: weak})
+        t += 0.1
+    assert res.labels[7].startswith("ID:1 |") and mod.pos_hits == 1
+    assert met["total_pengunjung"] == 1
+
+
+def test_galang_visit_report_after_resume_window(monkeypatch):
+    """Hilang lebih lama dari jendela sambung → laporan kunjungan; kembali = ID sama, timer baru."""
+    import numpy as np
+    _mod, step, events, t = _visit_then_hide(monkeypatch, 4.0, resume_s=3.0)
+    done = [e for e in events if e.type == "kunjungan_selesai"]
+    assert [e.track_id for e in done] == [1]
+    assert done[0].data["meja_s"] == 5.0
+    # frame 1–4 "diam" (klasifikasi pertama di frame ke-5, seperti skrip Galang)
+    assert done[0].data["diam_s"] == 0.4 and done[0].data["makan_s"] == 4.6
+    met, res = step(t, {7: BIG}, {7: ("makan", 0.9)}, {7: np.array([1.0, 0, 0])})
+    assert res.labels[7].startswith("ID:1 |") and res.labels[7].endswith("D:0.1s")
+    assert met["total_pengunjung"] == 1
+
+
+def test_galang_timers_follow_real_frame_time_when_host_fps_is_wrong(monkeypatch):
+    """Host mengira kamera 1 FPS (DeepStream baru mulai) padahal frame tiap 0,1 dtk:
+    timer tetap mengikuti waktu nyata, dan buffer ByteTrack menyesuaikan FPS terukur."""
+    zones = [("meja", [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])]
+    mod, step, _, _ = _galang(monkeypatch, zones=zones, fps=1, min_seen_s=0)
+    assert mod.tracker.max_frames_lost == 1
+    for i in range(100):                                 # 10 dtk nyata
+        _, res = step(i * 0.1, {1: BIG})
+    d = float(res.labels[1].rsplit("D:", 1)[1].rstrip("s"))
+    assert 9.9 <= d <= 10.2
+    assert mod.tracker.max_frames_lost >= 7              # ±1 dtk pada ±10 FPS
+
+
+def test_galang_sends_heatmap_of_foot_points(monkeypatch):
+    _mod, step, _, _ = _galang(monkeypatch, min_seen_s=0)
+    for i in range(5):
+        _, res = step(i * 0.1, {1: BIG, 2: [50, 10, 60, 40]})   # ID 2 terlalu kecil
+    assert res.heat is not None and res.heat.sum() == 5
+    assert res.heat[70 // 8, 20 // 8] == 5                # kaki (20, 70)
+
+
+def _restart(monkeypatch, gap_s):
+    """Sesi 1: A di meja 5 dtk lalu aplikasi ditutup. Sesi 2 (modul baru) setelah gap_s."""
+    import json
+
+    import numpy as np
+    zones = [("meja", [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])]
+    mod1, step1, _, _ = _galang(monkeypatch, zones=zones, min_seen_s=1.0)
+    mod1.reid = True
+    a = np.array([1.0, 0, 0])
+    t = 100.0
+    while t < 104.95:
+        step1(t, {1: BIG}, {1: ("makan", 0.9)}, {1: a})
+        t += 0.1
+    state = json.loads(json.dumps(mod1.suspend(t)))      # host menyimpan sebagai JSON
+    mod2, step2, events2, _ = _galang(monkeypatch, zones=zones, min_seen_s=1.0)
+    mod2.reid = True
+    mod2.resume(state, gap_s)
+    return mod2, step2, events2, a
+
+
+def test_galang_memory_survives_short_restart(monkeypatch):
+    """Dibuka lagi 40 dtk kemudian (ts sumber mulai dari 0 lagi): ID 1, timer lanjut, tidak baru."""
+    _mod, step, events, a = _restart(monkeypatch, 40.0)
+    met, res = step(0.0, {3: BIG}, {3: ("makan", 0.9)}, {3: a})   # frame pertama sesi 2
+    assert res.labels[3].startswith("ID:1 | makan") and res.labels[3].endswith("D:5.1s")
+    assert met["total_pengunjung"] == 1 and not events
+    for i in range(1, 30):                               # orang lain datang: ID 2, bukan 1
+        met, res = step(i * 0.1, {3: BIG, 4: [100, 10, 120, 70]},
+                        {3: ("makan", 0.9)}, {3: a, 4: np.array([0, 1.0, 0])})
+    assert res.labels[4].startswith("ID:2 |") and met["total_pengunjung"] == 2
+
+
+def test_galang_long_restart_reports_old_visit(monkeypatch):
+    """Dibuka lagi 20 menit kemudian: kunjungan lama dilaporkan pada waktu terakhir terlihat;
+    orang yang sama tetap dikenali Re-ID (ID 1, bukan pengunjung baru) dengan timer baru
+    selama masih dalam ingatan Re-ID."""
+    mod, step, events, a = _restart(monkeypatch, 1200.0)
+    mod.reid_memory_s = 3600.0                           # galeri Re-ID masih ingat 20 menit
+    met, res = step(50.0, {3: BIG}, {3: ("makan", 0.9)}, {3: a})
+    done = [e for e in events if e.type == "kunjungan_selesai"]
+    assert [e.track_id for e in done] == [1] and done[0].data["meja_s"] == 5.0
+    assert abs(done[0].ts - (50.0 - 1200.0 - 0.1)) < 0.2  # = terakhir terlihat, waktu sesi 2
+    assert res.labels[3].startswith("ID:1 |") and res.labels[3].endswith("D:0.1s")
+    assert met["total_pengunjung"] == 1
+
+
+def test_baseline_module_without_suspend_falls_back_to_close():
+    from aio_cctv.core.paths import BUNDLED_MODULES_DIR
+    from aio_cctv.modules.manifest import load_manifest
+    from aio_cctv.pipeline import Pipeline
+    from aio_cctv.zones.models import Profile, SourceConfig
+
+    m = load_manifest(BUNDLED_MODULES_DIR / "baseline")
+    pipe = Pipeline(m, Profile(profile_id="p", source=SourceConfig(uri="")), (64, 48), 10,
+                    camera_id="uji", inference="deepstream")
+    assert pipe.suspend(1.0) is None
+    assert pipe.close(1.0) == []

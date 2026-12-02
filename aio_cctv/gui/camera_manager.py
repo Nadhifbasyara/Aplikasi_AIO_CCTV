@@ -18,7 +18,6 @@ from aio_cctv.sources.url_builder import build_url, mask
 from aio_cctv.storage.aggregator import record_alert
 from aio_cctv.storage.db import purge
 from aio_cctv.storage.writer import StorageWriter
-from aio_cctv.web.state import CameraView, WebState
 from aio_cctv.zones.models import Profile, SourceConfig
 
 log = logging.getLogger(__name__)
@@ -98,7 +97,7 @@ class CameraManager(QObject):
 
         # Fase 7: satu writer SQLite untuk semua kamera + aturan host + sumber daya PC
         self.db_path = db_path
-        self.frames = FrameHub()                   # frame terakhir per kamera (web, ekspor)
+        self.frames = FrameHub()                   # frame terakhir per kamera (ekspor profil)
         self.storage = StorageWriter(db_path)      # membuat skema bila DB belum ada
         try:
             if removed := purge(db_path, app_settings()["retention_days"]):
@@ -107,15 +106,9 @@ class CameraManager(QObject):
             log.warning("retensi data dilewati: %s", e)
         self.storage.start()
 
-        # Fase 8: dashboard web lokal — state aman-thread, server dijalankan start_web()
-        self.web_state = WebState(db_path, self.frames)
-        self.web = None
-        self.web_error = ""
-        self._sync_web()
-        self.cameras_changed.connect(self._sync_web)
-        self.modules_changed.connect(self._sync_web)
-        self.worker_started.connect(lambda cid: self.web_state.set_running(cid, True))
-        self.worker_stopped.connect(lambda cid: self.web_state.set_running(cid, False))
+        # pesan error terakhir per kamera (kartu halaman Kamera); dihapus saat kamera dijalankan
+        self.errors: dict[str, str] = {}
+        self.worker_started.connect(lambda cid: self.errors.pop(cid, None))
 
         self._host_rules: dict[str, RuleEngine] = {}
         self._last_stats: dict[str, dict] = {}
@@ -261,38 +254,8 @@ class CameraManager(QObject):
         for cid in list(self.workers):
             self.stop(cid)
 
-    # ------------------------------------------------------------ dashboard web (Fase 8)
-    def _sync_web(self) -> None:
-        self.web_state.set_modules(self.modules)
-        self.web_state.set_cameras([CameraView(c.id, c.name, self.module_id(c), self.profile_path(c))
-                                    for c in self.cameras.values()])
-
-    def start_web(self, settings: dict | None = None) -> bool:
-        from aio_cctv.web.auth import web_password_hash
-        from aio_cctv.web.server import WebServer
-
-        self.stop_web()
-        s = settings or app_settings()
-        if not s["web_enabled"]:
-            self.web_error = ""
-            return False
-        self.web_state.auth_required = bool(s["web_lan"])
-        self.web_state.password_hash = web_password_hash() if s["web_lan"] else ""
-        server = WebServer(self.web_state, int(s["web_port"]), bool(s["web_lan"]))
-        if server.start():
-            self.web, self.web_error = server, ""
-            return True
-        self.web_error = server.error
-        return False
-
-    def stop_web(self) -> None:
-        if self.web is not None:
-            self.web.stop()
-            self.web = None
-
     def shutdown(self) -> None:
         """Dipanggil saat aplikasi ditutup: worker berhenti dulu (flush agregat), lalu writer."""
-        self.stop_web()
         self._host_timer.stop()
         self._sys_timer.stop()
         self.stop_all()
@@ -306,11 +269,10 @@ class CameraManager(QObject):
 
     def _on_stats(self, cam_id: str, s: dict) -> None:
         self._last_stats[cam_id] = s
-        self.web_state.set_stats(cam_id, s)
         self.stats_updated.emit(cam_id, s)
 
     def _on_error(self, cam_id: str, msg: str) -> None:
-        self.web_state.set_error(cam_id, msg)
+        self.errors[cam_id] = msg
         if msg.startswith("Modul error") and (eng := self._host_rules.get(cam_id)) is not None:
             self._emit_host_alerts(cam_id, eng.evaluate_host(time.monotonic(), None, True, None))
 

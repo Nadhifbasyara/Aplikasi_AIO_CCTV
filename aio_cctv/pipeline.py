@@ -79,6 +79,16 @@ class Pipeline:
         finally:
             self.release()
 
+    def suspend(self, ts: float) -> dict | None:
+        """Pengganti close() untuk kamera live: status modul (JSON) atau None → panggil close()."""
+        state = self.module.suspend(ts)
+        if state is not None:
+            self.release()
+        return state
+
+    def resume(self, state: dict, gap_s: float) -> bool:
+        return self.module.resume(state, gap_s)
+
     def release(self) -> None:
         """Lepas model bersama; aman dipanggil berkali-kali."""
         if self.shared:

@@ -1,4 +1,4 @@
-# Kontrak Modul Analitik AIO-CCTV — v1.0
+# Kontrak Modul Analitik AIO-CCTV — v1.1
 
 Panduan untuk pembuat modul (TA-1: perilaku konsumen, TA-2: produktivitas pegawai).
 Dengan mengikuti kontrak ini, model YOLO11, tracker, dan analitik kalian bisa dijalankan aplikasi desktop AIO-CCTV pada banyak kamera, **tanpa mengubah kode aplikasi**.
@@ -175,6 +175,30 @@ class ConsumerModule(AnalyticsModule):
 5. `process()` harus cepat. Waktunya diukur terpisah sebagai `module_ms` dan ikut menentukan berapa kamera yang sanggup dilayani satu PC.
 6. Pengecualian dari modul tidak menjatuhkan aplikasi: hanya kamera yang memakai modul itu yang berhenti, dengan pesan "Modul error".
 7. **Hitungan sebaiknya dikirim sebagai event**, bukan hanya angka kumulatif. Host menyimpan metrik sebagai agregat per menit, dan penghitung kumulatif (mis. total masuk) kembali ke 0 setiap kali kamera dijalankan ulang. Kirim `Event("masuk", ...)` per kejadian, sehingga dashboard dan laporan bisa menghitung per jam dengan benar. Metrik kumulatif boleh tetap dikirim untuk tampilan live.
+
+## 5a. Ingatan antar-sesi (opsional, v1.1)
+
+Saat kamera live (RTSP/DVR/DeepStream) dihentikan atau aplikasi ditutup, host memanggil `suspend(ts)` **menggantikan** `close()`. Status yang dikembalikan disimpan host ke `module_state/<kamera>.json`. Saat kamera dijalankan lagi, instans baru menerima `resume(state, gap_s)` sebelum `process()` pertama, dengan `gap_s` = berapa detik kamera mati.
+
+```python
+def suspend(self, ts: float) -> dict | None:
+    # hanya tipe JSON; waktu disimpan RELATIF terhadap ts ("terakhir terlihat 3,2 dtk lalu"),
+    # karena ts sesi berikutnya mulai dari domain waktu baru
+    return {"v": 1, "visitors": {...}}
+
+def resume(self, state: dict, gap_s: float) -> None:
+    self._restore = (state, gap_s)      # pasang pada frame pertama (ts baru baru diketahui di sana)
+```
+
+| Aturan | Isi |
+|---|---|
+| Kapan dipakai | Hanya kamera live. Sumber file selalu memakai `close()` |
+| Tidak didukung | `suspend()` mengembalikan `None` (bawaan) → host memanggil `close()` seperti v1.0 |
+| Status dipakai | Sekali saja, hanya untuk modul dan **versi** yang sama, maksimal 7 hari |
+| Isi | Tanpa citra. Vektor ciri Re-ID boleh (tetap lokal, tidak dikirim ke mana pun) |
+| Sesi yang masih terbuka | Jangan ditutup di `suspend()`. Bila `gap_s` terlalu lama, tutup dan kirim event-nya dari `process()` pertama dengan `ts` = waktu terakhir terlihat pada domain waktu sesi baru (`ts - gap_s - umur`) |
+
+Contoh lengkap: `modules/galang-botsort/analyzer.py` (`suspend`, `resume`, `_apply_restore`).
 
 ## 6. Menguji sebelum serah terima
 

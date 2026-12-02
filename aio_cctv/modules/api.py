@@ -7,6 +7,9 @@ Host memanggil satu instans modul per kamera:
     m = Kelas(ctx)                        # sekali, saat kamera mulai
     r = m.process(frame, detections, ts)  # tiap frame yang diproses
     m.close(ts)                           # sekali, saat kamera berhenti
+Opsional (v1.1) — ingatan modul bertahan saat kamera/aplikasi dijalankan ulang:
+    s = m.suspend(ts)                     # pengganti close(): status JSON, atau None = pakai close()
+    m.resume(s, gap_s)                    # instans BARU, sebelum process() pertama; gap_s = lama mati
 """
 from __future__ import annotations
 
@@ -15,7 +18,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import supervision as sv
 
-API_VERSION = "1.0"
+API_VERSION = "1.1"                         # 1.1: suspend()/resume() opsional
 
 
 @dataclass(frozen=True)
@@ -89,3 +92,15 @@ class AnalyticsModule:
     def close(self, ts: float) -> list[Event]:
         """Tutup sesi yang masih terbuka (mis. dwell/idle berjalan) saat kamera berhenti."""
         return []
+
+    def suspend(self, ts: float) -> dict | None:
+        """Opsional (v1.1). Dipanggil host MENGGANTIKAN close() saat kamera live berhenti.
+        Kembalikan status yang ingin dilanjutkan (hanya tipe JSON: dict/list/str/angka/bool;
+        waktu disimpan RELATIF terhadap `ts`, mis. "hilang 3,2 dtk lalu"). Sesi yang masih
+        terbuka JANGAN ditutup di sini. None = tidak didukung → host memanggil close()."""
+        return None
+
+    def resume(self, state: dict, gap_s: float) -> None:
+        """Opsional (v1.1). Dipanggil pada instans baru sebelum process() pertama dengan hasil
+        suspend() sesi sebelumnya; `gap_s` = detik kamera mati. Modul memutuskan sendiri apa yang
+        dilanjutkan dan apa yang ditutup (event penutupan dikirim dari process() berikutnya)."""

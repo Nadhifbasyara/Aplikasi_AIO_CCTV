@@ -54,6 +54,7 @@ class Aggregator:
         self._hour: int | None = None
         self._heat_base: np.ndarray | None = None  # grid kumulatif saat jam berjalan dimulai
         self._heat_last: np.ndarray | None = None
+        self._heat_prior: np.ndarray | None = None  # heatmap jam ini dari sesi sebelumnya (DB)
 
     def consume(self, res: ModuleResult, ts: float, wall_ts: float) -> None:
         """ts = waktu sumber (monotonic / posisi video), wall_ts = epoch frame yang sama."""
@@ -91,13 +92,39 @@ class Aggregator:
             self._heat_base = self._heat_last.copy() if self._heat_last is not None else None
         if self._heat_base is None:
             self._heat_base = np.zeros_like(grid)
+        if hour != self._hour:                     # jam pertama sesi ini, atau jam berganti
+            self._heat_prior = self._stored_heat(hour, grid.shape)
         self._hour = hour
         self._heat_last = grid.copy()
+
+    def _stored_heat(self, hour: int, shape) -> np.ndarray | None:
+        """Heatmap jam ini yang sudah tersimpan (kamera dijalankan ulang di jam yang sama).
+        Tanpa ini baris jam itu ditimpa sesi baru dan heatmap sesi sebelumnya hilang."""
+        path = getattr(self.writer, "db_path", None)
+        if path is None:
+            return None
+        if hasattr(self.writer, "flush"):          # baris sesi sebelumnya mungkin masih antre
+            self.writer.flush(timeout=2.0)
+        try:
+            from aio_cctv.storage.db import connect
+            con = connect(path, readonly=True)
+            try:
+                row = con.execute("SELECT rows, cols, grid FROM heat_hour WHERE camera_id=? AND "
+                                  "module_id=? AND hour_ts=?", (self.cam, self.mod, hour)).fetchone()
+            finally:
+                con.close()
+        except Exception:  # noqa: BLE001 — DB belum ada / terkunci: anggap kosong
+            return None
+        if row is None or (row["rows"], row["cols"]) != tuple(shape):
+            return None
+        return np.frombuffer(zlib.decompress(row["grid"]), np.float32).reshape(shape).copy()
 
     def _flush_heat(self) -> None:
         if self._hour is None or self._heat_last is None or self._heat_base is None:
             return
         delta = np.clip(self._heat_last - self._heat_base, 0, None).astype(np.float32)
+        if self._heat_prior is not None and self._heat_prior.shape == delta.shape:
+            delta = delta + self._heat_prior
         if delta.any():
             self.writer.put(INS_HEAT, (self.cam, self.mod, self._hour, delta.shape[0],
                                        delta.shape[1], zlib.compress(delta.tobytes())))

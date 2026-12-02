@@ -537,6 +537,9 @@ class ZoneEditorPage(QWidget):
     def _on_click(self, pos: QPointF) -> None:
         if self.pix_item.pixmap().isNull():
             return
+        rect = self.pix_item.sceneBoundingRect()   # klik di luar gambar → tepi gambar terdekat
+        pos = QPointF(min(max(pos.x(), rect.left()), rect.right() - 1),
+                      min(max(pos.y(), rect.top()), rect.bottom() - 1))
         self.draft.append(pos)
         self.canvas.drafting = True
         self._redraw_draft()

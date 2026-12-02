@@ -1,7 +1,7 @@
 """Frame terakhir per kamera, aman dibaca dari thread lain (Fase 8).
 
 Worker menitipkan frame pada laju tampilan GUI yang sudah ada (display_fps), jadi tidak
-ada anotasi tambahan. Pembacanya: snapshot/MJPEG dashboard web dan snapshot ekspor profil.
+ada anotasi tambahan. Pembacanya: snapshot ekspor profil.
 """
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ class FrameHub:
             return self._frames.get(cam_id)
 
     def wanted(self, cam_id: str, within_s: float = 5.0) -> bool:
-        """Perlu dititipi frame? Ya bila diminta (web, thumbnail) dalam `within_s` detik terakhir,
+        """Perlu dititipi frame? Ya bila diminta (thumbnail, ekspor) dalam `within_s` detik terakhir,
         atau belum punya frame sama sekali. Dipakai worker untuk render hemat (Fase 9 §5.5)."""
         with self._lock:
             if cam_id not in self._frames:

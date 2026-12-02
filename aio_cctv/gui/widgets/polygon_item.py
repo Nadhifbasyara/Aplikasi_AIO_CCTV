@@ -86,9 +86,12 @@ class _Shape:
             h.setVisible(visible)
 
     def _norm(self, points: list[QPointF], w: int, h: int) -> list[tuple[float, float]]:
-        # mapToScene: benar walaupun bentuknya digeser utuh atau view di-zoom
-        return [(round(self.mapToScene(p).x() / (w - 1), 4),
-                 round(self.mapToScene(p).y() / (h - 1), 4)) for p in points]
+        # mapToScene: benar walaupun bentuknya digeser utuh atau view di-zoom. Titik yang
+        # diklik/digeser sedikit keluar gambar dijepit ke tepinya (koordinat wajib 0..1).
+        def unit(v: float) -> float:
+            return min(1.0, max(0.0, round(v, 4)))
+        return [(unit(self.mapToScene(p).x() / (w - 1)), unit(self.mapToScene(p).y() / (h - 1)))
+                for p in points]
 
 
 class EditablePolygon(QGraphicsPolygonItem, _Shape):

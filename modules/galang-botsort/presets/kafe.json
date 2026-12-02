@@ -1,0 +1,22 @@
+{
+  "preset_id": "kafe",
+  "label": "Kafe",
+  "description": "Pengunjung unik, lama antre, lama di meja, dan aktivitas pelanggan",
+  "slots": [
+    {"key": "antre", "kind": "zone", "role": "antre", "label": "Zona antre",
+     "hint": "Lantai area antre di depan kasir", "optional": true},
+    {"key": "meja", "kind": "zone", "role": "meja", "label": "Zona meja",
+     "hint": "Area meja & kursi pelanggan", "multiple": true}
+  ],
+  "rules": [
+    {"id": "antre_panjang", "type": "metric_gt", "metric": "orang_antre", "threshold": 4,
+     "for_s": 60, "message": "Antrean lebih dari 4 orang selama 1 menit"}
+  ],
+  "dashboard": [
+    {"type": "kpi", "event": "pengunjung_baru", "title": "Total pengunjung"},
+    {"type": "hourly", "event": "pengunjung_baru", "title": "Pengunjung per jam"},
+    {"type": "event_stats", "event": "kunjungan_selesai", "field": "antre_s", "title": "Lama antre"},
+    {"type": "event_stats", "event": "kunjungan_selesai", "field": "meja_s", "title": "Lama di meja"},
+    {"type": "heatmap"}
+  ]
+}

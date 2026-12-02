@@ -18,11 +18,10 @@ dependencies = [
 gui   = ["PyQt6>=6.7", "pyqtgraph>=0.13", "keyring", "keyrings.alt", "platformdirs",
          "shapely>=2.0",   # shapely: validasi poligon editor zona (Fase 5 §5.6)
          "psutil", "nvidia-ml-py"]   # pemakaian CPU/RAM/GPU -> system_minute (Fase 7)
-web   = ["fastapi>=0.110", "uvicorn>=0.29"]   # dashboard web lokal (Fase 8 §8)
 rtsp  = ["av>=12", "onvif-zeep", "WSDiscovery"]                        
-reid  = ["onnxruntime-gpu>=1.20"]                 # Re-ID pengunjung modul galang-botsort
+reid  = ["onnxruntime-gpu>=1.20"]                 # Re-ID pengunjung modul Galang
 eval  = ["motmetrics", "pandas", "matplotlib"]                         
-dev   = ["pytest", "ruff", "httpx"]           # httpx: TestClient FastAPI
+dev   = ["pytest", "ruff"]
 
 [tool.ruff]
 line-length = 100
@@ -30,5 +29,5 @@ line-length = 100
 [tool.setuptools.packages.find]
 include = ["aio_cctv*"]
 [tool.setuptools.package-data]
-# berkas non-Python yang dibaca saat runtime (skema DB, halaman web, ikon tema)
-aio_cctv = ["storage/schema.sql", "web/static/*", "gui/assets/*.svg"]
+# berkas non-Python yang dibaca saat runtime (skema DB, ikon tema)
+aio_cctv = ["storage/schema.sql", "gui/assets/*.svg"]

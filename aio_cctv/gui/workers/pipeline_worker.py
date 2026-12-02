@@ -9,6 +9,7 @@ from PyQt6.QtGui import QImage
 from aio_cctv.alerts.rules import Rule, RuleEngine
 from aio_cctv.annotate import fmt_value
 from aio_cctv.gui.utils import to_qimage
+from aio_cctv.modules import state_store
 from aio_cctv.modules.api import ModuleResult
 from aio_cctv.modules.host import ModuleError
 from aio_cctv.modules.registry import ModuleInfo
@@ -59,7 +60,7 @@ class PipelineWorker(QThread):
         self.module, self.module_id = module, module_id
         self.module_params = module_params or {}
         self.storage = storage                     # StorageWriter bersama, atau None (tanpa DB)
-        self.frames = frames                       # FrameHub bersama (web & ekspor), atau None
+        self.frames = frames                       # FrameHub bersama (ekspor profil), atau None
         self.rules = RuleEngine(rules or [])
         self.region_of_role: dict[str, set[str]] = defaultdict(set)
         for shape in [*profile.zones, *profile.lines]:
@@ -180,6 +181,12 @@ class PipelineWorker(QThread):
                                         self.settings.get("inference", "shared"),
                                         max_batch=int(self.settings.get("max_batch", 8)),
                                         max_wait_ms=float(self.settings.get("max_wait_ms", 5)))
+                        if is_rtsp:                 # lanjutkan ingatan sesi sebelumnya (v1.1)
+                            m = self.module.manifest
+                            if (saved := state_store.load(self.cam_id, m.id, m.version)) \
+                                    and pipe.resume(*saved):
+                                log.info("kamera %s: ingatan modul dilanjutkan (mati %.0f dtk)",
+                                         self.cam_id, saved[1])
                     res = pipe.step(f.image, f.ts, f.detections)
                     if is_ds:
                         pipe.times.detect_ms = src.infer_ms
@@ -300,7 +307,15 @@ class PipelineWorker(QThread):
                     n, t_fps = 0, now
             if pipe is not None:                   # tutup sesi modul yang masih terbuka
                 pipe_, pipe = pipe, None
-                closing = pipe_.close(last_ts)
+                # kamera live: simpan ingatan modul agar sesi berikutnya melanjutkan (v1.1);
+                # modul tanpa suspend() / sumber file: tutup seperti biasa
+                state = pipe_.suspend(last_ts) if is_rtsp else None
+                if state is not None:
+                    m = self.module.manifest
+                    state_store.save(self.cam_id, m.id, m.version, state)
+                    closing = []
+                else:
+                    closing = pipe_.close(last_ts)
                 if agg is not None:
                     agg.events(closing, last_ts, last_wall)
                 self.result_ready.emit(self.cam_id, ModuleResult(sv.Detections.empty(),
@@ -308,7 +323,7 @@ class PipelineWorker(QThread):
         except ModuleError as e:                   # hanya kamera ini yang berhenti
             self.error.emit(self.cam_id, mask(f"Modul error — {e}"))
         except Exception as e:                     # jangan biarkan thread mati diam-diam
-            # pesan bisa memuat URL sumber; tampil di tile, kartu kamera, dan dashboard web
+            # pesan bisa memuat URL sumber; tampil di tile dan kartu kamera
             self.error.emit(self.cam_id, mask(f"{type(e).__name__}: {e}"))
         finally:
             if pipe is not None:                   # error di tengah jalan: lepas model bersama

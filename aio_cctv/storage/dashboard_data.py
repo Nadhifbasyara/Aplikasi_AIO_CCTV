@@ -1,5 +1,4 @@
-"""Data dashboard per kamera (Fase 7 §3.4), dipakai bersama halaman Analitik desktop dan
-dashboard web (Fase 8 §8) — angka keduanya berasal dari fungsi yang sama."""
+"""Data dashboard per kamera (Fase 7 §3.4) untuk halaman Analitik desktop dan laporan."""
 from aio_cctv.storage import queries as q
 
 AGG_LABELS = {"avg": "rata-rata", "max": "maks", "last": "nilai akhir", "sum": "total"}
@@ -22,8 +21,15 @@ def fmt_seconds(sec: float) -> str:
 
 
 def field_stats(values_by_region: dict[str, list[float]], field: str) -> dict:
-    """Ringkasan generik satu field angka event: per zona + sebaran (histogram) gabungan."""
+    """Ringkasan generik satu field angka event: per zona + sebaran (histogram) gabungan.
+
+    Field durasi (`_s`) bernilai 0 diabaikan: artinya orang itu tidak pernah berada di area
+    yang diukur (mis. `meja_s` = 0 untuk tamu yang tidak duduk), jadi tidak ikut sebaran,
+    rata-rata, maupun median "lama di meja"."""
     import statistics
+
+    if is_seconds(field):
+        values_by_region = {r: [x for x in v if x > 0] for r, v in values_by_region.items()}
 
     regions = {r: {"n": len(v), "avg": sum(v) / len(v), "median": statistics.median(v),
                    "max": max(v), "min": min(v)} for r, v in values_by_region.items() if v}
@@ -86,6 +92,8 @@ def load_dashboard(db, cam_id: str, manifest, widgets: list[dict], start: float,
             d["max"] = q.metric_summary(db, cam_id, manifest.id, spec.key, start, end, "max")
             d["latest"] = q.metric_latest(db, cam_id, manifest.id, spec.key, start, end)
             d["now"] = {r: v for (k, r), v in now.items() if k == spec.key}
+        elif kind == "kpi" and w.get("event"):   # jumlah event pada rentang (mulai 0 tiap hari)
+            d["count"] = q.event_counts(db, cam_id, start, end).get(w["event"], 0)
         elif kind == "timeseries" and spec:
             d["series"] = q.metric_series(db, cam_id, manifest.id, spec.key, start, end, agg, bucket)
             d["bucket_s"] = bucket
