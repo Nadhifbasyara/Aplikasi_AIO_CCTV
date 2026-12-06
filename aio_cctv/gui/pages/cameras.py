@@ -316,6 +316,7 @@ class CamerasPage(QWidget):
         manager.modules_changed.connect(self.refresh)
         manager.worker_started.connect(lambda _: self.refresh())
         manager.worker_stopped.connect(lambda _: self.refresh())
+        manager.error_changed.connect(lambda _: self.refresh())
         self.refresh()
 
     def _setup_ui(self) -> None:

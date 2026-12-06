@@ -86,6 +86,7 @@ class CameraManager(QObject):
     worker_stopped = pyqtSignal(str)
     alert_raised = pyqtSignal(str, dict)       # cam_id, alert (sudah tertulis ke DB)
     stats_updated = pyqtSignal(str, dict)      # cam_id, statistik worker (tiap detik)
+    error_changed = pyqtSignal(str)            # cam_id: status error kamera muncul/hilang
 
     def __init__(self, db_path=DB_FILE):
         super().__init__()
@@ -107,6 +108,7 @@ class CameraManager(QObject):
         self.storage.start()
 
         # pesan error terakhir per kamera (kartu halaman Kamera); dihapus saat kamera dijalankan
+        # atau saat streaming pulih lagi (gangguan sesaat yang sudah lewat bukan "Error")
         self.errors: dict[str, str] = {}
         self.worker_started.connect(lambda cid: self.errors.pop(cid, None))
 
@@ -269,10 +271,15 @@ class CameraManager(QObject):
 
     def _on_stats(self, cam_id: str, s: dict) -> None:
         self._last_stats[cam_id] = s
+        if s.get("state") == "streaming" and cam_id in self.errors and \
+                not self.errors[cam_id].startswith("Modul error"):
+            del self.errors[cam_id]
+            self.error_changed.emit(cam_id)
         self.stats_updated.emit(cam_id, s)
 
     def _on_error(self, cam_id: str, msg: str) -> None:
         self.errors[cam_id] = msg
+        self.error_changed.emit(cam_id)
         if msg.startswith("Modul error") and (eng := self._host_rules.get(cam_id)) is not None:
             self._emit_host_alerts(cam_id, eng.evaluate_host(time.monotonic(), None, True, None))
 

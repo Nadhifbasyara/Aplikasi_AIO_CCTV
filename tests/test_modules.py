@@ -414,6 +414,59 @@ def test_galang_long_restart_reports_old_visit(monkeypatch):
     assert met["total_pengunjung"] == 1
 
 
+def test_galang_total_resets_at_midnight(monkeypatch):
+    """Total pengunjung dihitung per hari; nomor ID tetap berlanjut melewati tengah malam."""
+    mod, step, _events, _ = _galang(monkeypatch, min_seen_s=0)
+    day = ["2026-12-05"]
+    monkeypatch.setattr(mod, "_today", lambda: day[0])
+    mod.day = day[0]
+    for i in range(12):
+        met, _ = step(i * 0.1, {1: BIG})
+    assert met["total_pengunjung"] == 1
+    day[0] = "2026-12-06"
+    met, _ = step(1.2, {1: BIG})                         # orang yang sama, sudah hari baru
+    assert met["total_pengunjung"] == 0
+    for i in range(13, 25):
+        met, res = step(i * 0.1, {1: BIG, 2: [100, 10, 120, 70]})
+    assert met["total_pengunjung"] == 1 and res.labels[2].startswith("ID:2 |")
+    assert res.labels[1].startswith("ID:1 |")            # orang dari kemarin tetap ID 1
+
+
+def test_galang_ids_restart_from_one_each_day(monkeypatch):
+    """Hari baru, kafe kosong: pengunjung pertama hari itu = ID 1 lagi (bukan ID 4)."""
+    mod, step, events, _ = _galang(monkeypatch, min_seen_s=0, resume_s=1.0)
+    day = ["2026-12-05"]
+    monkeypatch.setattr(mod, "_today", lambda: day[0])
+    mod.day = day[0]
+    t = 0.0
+    for tid in (1, 2, 3):                                # tiga tamu bergantian kemarin
+        for _ in range(12):
+            step(t, {tid: BIG})
+            t += 0.1
+        t += 5.0
+    step(t, {})                                          # semua sudah pergi
+    assert mod.next_vid == 4
+    day[0] = "2026-12-06"
+    for _ in range(12):
+        t += 0.1
+        met, res = step(t, {9: BIG})
+    assert res.labels[9].startswith("ID:1 |") and met["total_pengunjung"] == 1
+    assert [e.track_id for e in events if e.type == "pengunjung_baru"] == [1, 2, 3, 1]
+
+
+def test_galang_restart_next_day_does_not_carry_total(monkeypatch):
+    """Ingatan disimpan kemarin: kunjungan boleh lanjut, tapi total hari ini mulai dari 0."""
+    import numpy as np
+    mod, step, _events, a = _restart(monkeypatch, 40.0)
+    mod._restore[0]["day"] = "2000-01-01"
+    met, res = step(0.0, {3: BIG}, {3: ("makan", 0.9)}, {3: a})
+    assert res.labels[3].startswith("ID:1 |") and met["total_pengunjung"] == 0
+    for i in range(1, 30):                               # tamu baru: ID 2 (1 masih dipakai)
+        met, res = step(i * 0.1, {3: BIG, 4: [100, 10, 120, 70]},
+                        {3: ("makan", 0.9)}, {3: a, 4: np.array([0, 1.0, 0])})
+    assert res.labels[4].startswith("ID:2 |") and met["total_pengunjung"] == 1
+
+
 def test_baseline_module_without_suspend_falls_back_to_close():
     from aio_cctv.core.paths import BUNDLED_MODULES_DIR
     from aio_cctv.modules.manifest import load_manifest

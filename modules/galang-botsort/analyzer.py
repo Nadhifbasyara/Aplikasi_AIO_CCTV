@@ -46,6 +46,7 @@ ID di overlay & event = ID PENGUNJUNG (stabil), bukan ID track tracker.
 """
 from __future__ import annotations
 
+import datetime
 import logging
 import os
 import threading
@@ -204,7 +205,8 @@ class CafeActivityModule(AnalyticsModule):
         w, h = ctx.frame_wh
         self.heat = np.zeros((h // self.CELL + 1, w // self.CELL + 1), dtype=np.float32)
         self.frame_idx = 0
-        self.unique: set[int] = set()             # ID pengunjung yang sudah dihitung
+        self.unique: set[int] = set()             # ID pengunjung yang sudah dihitung HARI INI
+        self.day = self._today()                  # tanggal lokal milik `unique`
         self.visitors: dict[int, _Stat] = {}      # vid -> timer kunjungan yang masih terbuka
         self.tracks: dict[int, list] = {}         # tid -> [pertama, terakhir, vid, kotak awal,
                                                   #         _Stat sementara]
@@ -315,6 +317,37 @@ class CafeActivityModule(AnalyticsModule):
         return Event("kunjungan_selesai", s.last_seen, None, vid, data)
 
     # ------------------------------------------------------------ utama
+    @staticmethod
+    def _today() -> str:
+        """Tanggal lokal (jam dinding). `ts` frame monotonic, jadi tidak bisa dipakai."""
+        return datetime.date.today().isoformat()  # noqa: DTZ011 — hari lokal disengaja
+
+    def _roll_day(self) -> None:
+        """Total pengunjung dan nomor ID dihitung per hari: lewat tengah malam → mulai lagi."""
+        today = self._today()
+        if today != self.day:
+            self.day = today
+            self._new_day()
+
+    def _new_day(self) -> None:
+        """Total ke 0 dan ID mulai dari 1. Orang yang masih terlacak dari kemarin memakai ID
+        lamanya sampai pergi (nomor itu dilewati, lihat `_new_vid`); ingatan Re-ID/posisi orang
+        yang sudah pergi dibuang supaya pengunjung hari ini tidak dikenali sebagai nomor lama."""
+        self.unique.clear()
+        self.next_vid = 1
+        carried = set(self.visitors) | {st[2] for st in self.tracks.values() if st[2] is not None}
+        self.gallery = {v: g for v, g in self.gallery.items() if v in carried}
+        self.last_box = {v: b for v, b in self.last_box.items() if v in carried}
+
+    def _new_vid(self) -> int:
+        """Nomor ID berikutnya yang tidak sedang dipakai orang yang masih terlacak/diingat."""
+        used = set(self.visitors) | set(self.gallery) | \
+            {st[2] for st in self.tracks.values() if st[2] is not None}
+        while self.next_vid in used:
+            self.next_vid += 1
+        vid, self.next_vid = self.next_vid, self.next_vid + 1
+        return vid
+
     def _clock(self, ts: float) -> None:
         """Langkah waktu frame ini + penyesuaian buffer ByteTrack ke FPS terukur."""
         if self.prev_ts is not None and 0 < ts - self.prev_ts:
@@ -330,7 +363,7 @@ class CafeActivityModule(AnalyticsModule):
     def suspend(self, ts: float) -> dict:
         """Status JSON; semua waktu relatif terhadap `ts` (umur dalam detik)."""
         return {
-            "v": 1, "next_vid": self.next_vid, "unique": sorted(self.unique),
+            "v": 1, "next_vid": self.next_vid, "unique": sorted(self.unique), "day": self.day,
             "reid_hits": self.reid_hits, "pos_hits": self.pos_hits,
             "visitors": {str(v): {"age": ts - s.last_seen, "frames": s.frames, "queue": s.queue,
                                   "dwell": s.dwell, "acts": s.acts, "buffer": list(s.buffer),
@@ -351,8 +384,12 @@ class CafeActivityModule(AnalyticsModule):
         state, gap = self._restore
         self._restore = None
         short = gap <= self.restart_memory_s       # mati sebentar = seperti tertutup sebentar
-        self.next_vid = max(self.next_vid, int(state["next_vid"]))
-        self.unique |= {int(v) for v in state["unique"]}
+        saved_day = state.get("day") or (            # format lama: tanggal dari lama jeda
+            datetime.datetime.now() - datetime.timedelta(seconds=gap)).date().isoformat()  # noqa: DTZ005
+        same_day = saved_day == self._today()      # ingatan kemarin: total & ID tidak lanjut
+        if same_day:
+            self.next_vid = max(self.next_vid, int(state["next_vid"]))
+            self.unique |= {int(v) for v in state["unique"]}
         self.reid_hits += int(state.get("reid_hits", 0))
         self.pos_hits += int(state.get("pos_hits", 0))
         events = []
@@ -376,11 +413,14 @@ class CafeActivityModule(AnalyticsModule):
         if short:
             for key, (b, age) in state["last_box"].items():
                 self.last_box[int(key)] = [np.asarray(b, np.float32), ts - float(age)]
+        if not same_day:
+            self._new_day()
         return events
 
     def process(self, frame, detections, ts: float) -> ModuleResult:
         self.frame_idx += 1
         self._clock(ts)
+        self._roll_day()
         tracks = self._track(frame, detections)
         events: list[Event] = self._apply_restore(ts) if self._restore else []
         labels: dict[int, str] = {}
@@ -430,7 +470,7 @@ class CafeActivityModule(AnalyticsModule):
                     busy.add(vid)
             if st[2] is None and st[4].frames >= self.min_frames and \
                     ts - st[0] >= self.min_seen_s:
-                vid, self.next_vid = self.next_vid, self.next_vid + 1
+                vid = self._new_vid()
                 self.unique.add(vid)
                 events.append(Event("pengunjung_baru", ts, None, vid, {}))
                 self.visitors[vid] = st[4]
