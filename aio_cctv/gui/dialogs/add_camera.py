@@ -5,6 +5,7 @@ lewat `net_tasks.run_async`, jadi dialog tidak pernah membeku.
 """
 import re
 import socket
+from urllib.parse import urlsplit
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QPixmap
@@ -43,6 +44,7 @@ from aio_cctv.gui.utils import app_settings, friendly_error, to_qimage
 from aio_cctv.gui.widgets.module_params import ModuleParamsForm
 from aio_cctv.gui.workers.net_tasks import discover_cameras, run_async
 from aio_cctv.modules.registry import DEFAULT_MODULE
+from aio_cctv.sources.discovery import ONVIF_PORTS, onvif_find_stream, pick_stream
 from aio_cctv.sources.probe import probe
 from aio_cctv.sources.snapshot import grab_frame
 from aio_cctv.sources.url_builder import BRANDS, has_channels, mask
@@ -134,6 +136,12 @@ class DiscoverDialog(QDialog):
     def selected_host(self) -> str:
         item = self.lst.currentItem()
         return item.data(Qt.ItemDataRole.UserRole) if item else ""
+
+    def selected_onvif_port(self) -> int:
+        """Port ONVIF perangkat terpilih (0 bila ditemukan lewat scan port saja)."""
+        item = self.lst.currentItem()
+        m = re.search(r"ONVIF :(\d+)", item.text()) if item else None
+        return int(m.group(1)) if m else 0
 
 
 class AddCameraDialog(QDialog):
@@ -365,6 +373,17 @@ class AddCameraDialog(QDialog):
         self.ed_host.setPlaceholderText("192.168.1.50")
         self.btn_find = QPushButton("Cari di Jaringan…")
         self.btn_find.clicked.connect(self._on_find)
+        self._onvif_port = 0                              # dari hasil pencarian, bila ada
+        self.btn_onvif = QPushButton("Ambil URL via ONVIF")
+        self.btn_onvif.setToolTip("Tanyakan alamat RTSP langsung ke kamera lewat ONVIF. "
+                                  "Isi Alamat IP, Username, dan Password dulu. Cocok untuk "
+                                  "kamera yang alamat stream-nya tidak diketahui.")
+        self.btn_onvif.clicked.connect(self._on_onvif)
+        self.lbl_onvif = QLabel()
+        self.lbl_onvif.setWordWrap(True)
+        self.lbl_onvif.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_onvif.setStyleSheet(f"color:{theme.MUTED};")
+        self.lbl_onvif.hide()
         host_row = QHBoxLayout()
         host_row.addWidget(self.ed_host, 1)
         host_row.addWidget(self.btn_find)
@@ -407,6 +426,13 @@ class AddCameraDialog(QDialog):
         form.addRow("Username", self.ed_user)
         form.addRow("Password", self.ed_pass)
         form.addRow("Stream", self.cbo_stream)
+        onvif_row = QVBoxLayout()
+        onvif_row.setContentsMargins(0, 0, 0, 0)
+        onvif_row.addWidget(self.btn_onvif)
+        onvif_row.addWidget(self.lbl_onvif)
+        onvif_w = QWidget()
+        onvif_w.setLayout(onvif_row)
+        form.addRow("ONVIF", onvif_w)
         self.row_channel_label = QLabel("Channel DVR")
         form.addRow(self.row_channel_label, self.spin_channel)
         self.row_url_label = QLabel("URL manual")
@@ -459,6 +485,9 @@ class AddCameraDialog(QDialog):
             w.setVisible(custom)
         for w in (self.ed_host, self.btn_find, self.spin_port, self.cbo_stream):
             w.setEnabled(not custom)
+        brand = BRANDS.get(self.cbo_brand.currentData(), {})
+        self.ed_user.setPlaceholderText(brand.get("user_hint", ""))   # mis. EZVIZ: admin +
+        self.ed_pass.setPlaceholderText(brand.get("pass_hint", ""))   # kode verifikasi
         multi = has_channels(self.cbo_brand.currentData())
         for w in (self.spin_channel, self.row_channel_label):
             w.setVisible(multi)
@@ -475,6 +504,52 @@ class AddCameraDialog(QDialog):
         dlg = DiscoverDialog(self)
         if dlg.exec() and (host := dlg.selected_host()):
             self.ed_host.setText(host)
+            self._onvif_port = dlg.selected_onvif_port()
+
+    # ------------------------------------------------------------------ ONVIF
+    def _on_onvif(self) -> None:
+        host = self.ed_host.text().strip()
+        if self.cbo_brand.currentData() == "custom" and not host:   # host dari URL manual
+            host = urlsplit(self.ed_url.text().strip()).hostname or ""
+        if not host:
+            self._onvif_note("Isi Alamat IP kamera dulu.", "warn")
+            return
+        brand = BRANDS.get(self.cbo_brand.currentData(), {})
+        ports = [p for p in (self._onvif_port, brand.get("onvif_port")) if p] + list(ONVIF_PORTS)
+        self._onvif_host = host
+        self.btn_onvif.setEnabled(False)
+        self._onvif_note("Menghubungi ONVIF kamera…")
+        run_async(onvif_find_stream, host, self.ed_user.text().strip(), self.ed_pass.text(),
+                  ports, on_done=self._on_onvif_done, on_failed=self._on_onvif_failed)
+
+    def _on_onvif_done(self, res: dict) -> None:
+        if not self._alive:
+            return
+        self.btn_onvif.setEnabled(True)
+        best = pick_stream(res["uris"], self.cbo_stream.currentData() or "main")
+        self._onvif_port = res["port"]
+        self.cbo_brand.setCurrentIndex(self.cbo_brand.findData("custom"))
+        self.ed_host.setText(self._onvif_host)
+        self.ed_url.setText(best["uri"])            # kredensial disisipkan saat dipakai
+        found = ", ".join(f"{d['profile']} {d['resolution'][0]}×{d['resolution'][1]}"
+                          if d.get("resolution") else d["profile"] for d in res["uris"])
+        self._onvif_note(f"ONVIF port {res['port']} ({res.get('auth', '')}): dipakai profil {best['profile']}. "
+                         f"Profil tersedia: {found}. Lanjutkan dengan Tes Koneksi.", "ok")
+
+    def _on_onvif_failed(self, msg: str) -> None:
+        if not self._alive:
+            return
+        self.btn_onvif.setEnabled(True)
+        if "No module named" in msg:
+            msg = "pustaka ONVIF belum terpasang (pip install onvif-zeep)"
+        msg = msg.replace(self.ed_pass.text(), "****") if self.ed_pass.text() else msg
+        self._onvif_note(f"ONVIF gagal: {msg}", "bad")
+
+    def _onvif_note(self, text: str, state: str = "") -> None:
+        color = {"ok": theme.OK, "warn": theme.WARN, "bad": theme.BAD}.get(state, theme.MUTED)
+        self.lbl_onvif.setStyleSheet(f"color:{color};")
+        self.lbl_onvif.setText(text)
+        self.lbl_onvif.show()
 
     def _config(self) -> CameraConfig:
         """CameraConfig sementara dari isi formulir (belum disimpan)."""

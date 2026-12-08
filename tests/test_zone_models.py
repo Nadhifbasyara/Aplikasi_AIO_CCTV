@@ -49,8 +49,54 @@ def test_dvr_channel_urls_and_masking():
     assert "channel=2&stream=0" in build_url("xmeye", "192.0.2.10", "u", "rahasia", "main",
                                              channel=2)
     assert build_url("tapo", "192.0.2.10", "u", "p", "sub", channel=5).endswith("/stream2")
+    assert build_url("ezviz", "192.0.2.10", "admin", "ABCDEF", "main") == \
+        "rtsp://admin:ABCDEF@192.0.2.10:554/h264/ch1/main/av_stream"
+    assert build_url("ezviz", "192.0.2.10", "admin", "x", "sub").endswith("/h264/ch1/sub/av_stream")
+    assert not has_channels("ezviz")
     cam = CameraConfig("uji-dvr", "DVR CH2", "dahua", host="192.0.2.10", user="admin", channel=2)
     uri = build_source_uri(cam, "rahasia")
     assert "channel=2" in uri and "rahasia" not in mask(uri)
     # cameras.json lama tanpa kunci channel/device tetap terbaca
     assert CameraConfig("uji-lama", "Lama", "hikvision").channel == 1
+
+
+def test_onvif_stream_pick_and_port_fallback(monkeypatch):
+    """ONVIF: kredensial dibuang dari URI, main/sub memilih profil, port dicoba berurutan."""
+    import pytest
+
+    from aio_cctv.sources import discovery as d
+
+    assert d.strip_credentials("rtsp://admin:X@192.0.2.5:554/ch1/main") == \
+        "rtsp://192.0.2.5:554/ch1/main"
+    uris = [{"profile": "sub", "uri": "rtsp://h/s", "resolution": (640, 360)},
+            {"profile": "main", "uri": "rtsp://h/m", "resolution": (1920, 1080)}]
+    assert d.pick_stream(uris, "main")["profile"] == "main"
+    assert d.pick_stream(uris, "sub")["profile"] == "sub"
+
+    tried = []
+
+    def fake(host, port, user, password, **_):
+        tried.append(port)
+        if port != 8000:
+            raise ConnectionError("Connection refused")
+        return uris
+    monkeypatch.setattr(d, "onvif_stream_uris", fake)
+    res = d.onvif_find_stream("192.0.2.5", "admin", "x", [80, 80, 8000, 2020])
+    assert res["port"] == 8000 and tried == [80, 8000]
+
+    modes = []
+
+    def denied(host, port, user, password, **opts):
+        modes.append(opts)
+        raise RuntimeError("Sender not Authorized")
+    monkeypatch.setattr(d, "onvif_stream_uris", denied)
+    with pytest.raises(RuntimeError, match="menolak login.*Detail"):
+        d.onvif_find_stream("192.0.2.5", "admin", "salah", [80])
+    assert len(modes) == len(d.AUTH_MODES)               # semua cara login dicoba
+
+    def digest_only(host, port, user, password, **opts):
+        if not opts.get("http_digest"):
+            raise RuntimeError("HTTP 401 Unauthorized")
+        return uris
+    monkeypatch.setattr(d, "onvif_stream_uris", digest_only)
+    assert d.onvif_find_stream("192.0.2.5", "admin", "x", [80])["auth"] == "http-digest"
