@@ -28,7 +28,8 @@ class SystemSampler:
                "gpu_pct": None, "vram_mb": None,
                # seluruh GPU (termasuk container DeepStream & desktop), daya, dan decoder
                # hardware — untuk membandingkan Jalur A vs B secara adil (Proposal §3.5.3)
-               "vram_total_mb": None, "gpu_watt": None, "nvdec_pct": None}
+               "vram_total_mb": None, "gpu_watt": None, "nvdec_pct": None,
+               "vram_cap_mb": None}               # kapasitas VRAM (tampilan, tidak ke DB)
         if self._gpu is not None:
             try:
                 out["gpu_pct"] = float(self._nvml.nvmlDeviceGetUtilizationRates(self._gpu).gpu)
@@ -42,6 +43,8 @@ class SystemSampler:
             for key, read in (
                     ("vram_total_mb",
                      lambda: self._nvml.nvmlDeviceGetMemoryInfo(self._gpu).used / 2**20),
+                    ("vram_cap_mb",
+                     lambda: self._nvml.nvmlDeviceGetMemoryInfo(self._gpu).total / 2**20),
                     ("gpu_watt", lambda: self._nvml.nvmlDeviceGetPowerUsage(self._gpu) / 1000),
                     ("nvdec_pct",
                      lambda: float(self._nvml.nvmlDeviceGetDecoderUtilization(self._gpu)[0]))):

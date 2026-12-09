@@ -118,12 +118,14 @@ class CameraManager(QObject):
         self._host_timer.timeout.connect(self._check_host_rules)
         self._host_timer.start(HOST_CHECK_MS)
         self._sys_samples: list[dict] = []
+        self.last_system: dict = {}                # sampel terakhir (CPU/GPU di halaman Live)
         self._sys_minute: int | None = None
         from aio_cctv.core.sysmon import SystemSampler
         self._sampler = SystemSampler()            # dibuat dini: sampel CPU pertama bermakna
         self._sys_timer = QTimer(self)
         self._sys_timer.timeout.connect(self._sample_system)
         self._sys_timer.start(SYSTEM_SAMPLE_MS)
+        QTimer.singleShot(1000, self._sample_system)   # angka CPU/GPU pertama tak menunggu 5 dtk
 
     def reload_modules(self) -> None:
         """Pindai ulang folder modul (setelah memasang modul). Kamera yang sedang berjalan
@@ -299,7 +301,8 @@ class CameraManager(QObject):
         if self._sys_minute is not None and minute != self._sys_minute:
             self._flush_system()
         self._sys_minute = minute
-        self._sys_samples.append({**self._sampler.sample(), "cams": len(self.workers)})
+        self.last_system = {**self._sampler.sample(), "cams": len(self.workers)}
+        self._sys_samples.append(self.last_system)
 
     def _flush_system(self) -> None:
         xs = self._sys_samples

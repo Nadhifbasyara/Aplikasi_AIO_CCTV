@@ -1,7 +1,6 @@
 """Grid multi-kamera dengan overlay analitik (Fase 5 §4) + panel Aktivitas Terbaru."""
 from datetime import datetime
 
-import psutil
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage
 from PyQt6.QtWidgets import (
@@ -36,6 +35,34 @@ def _action_style(color: str, hover: str, text: str = "white") -> str:
             f"QPushButton:disabled {{ background:#5A5A5A; color:#B5B5B5; }}")
 
 
+
+def resource_text(s: dict) -> tuple[str, str]:
+    """Teks ringkas CPU/GPU untuk bilah atas + tooltip rinci. Sampel dari CameraManager
+    (tiap 5 dtk, sama dengan yang tercatat di system_minute); GPU tidak ada → hanya CPU."""
+    cpu = s.get("cpu_pct")
+    parts = [f"CPU {cpu:.0f}%" if cpu is not None else "CPU –"]
+    tip = [f"CPU (seluruh PC): {cpu:.0f}%" if cpu is not None else "CPU: menunggu sampel"]
+    if s.get("ram_mb") is not None:
+        tip.append(f"RAM aplikasi: {s['ram_mb'] / 1024:.1f} GB")
+    if s.get("gpu_pct") is not None:
+        gpu = f"GPU {s['gpu_pct']:.0f}%"
+        used, cap = s.get("vram_total_mb"), s.get("vram_cap_mb")
+        if used is not None and cap:
+            gpu += f"  ·  VRAM {used / 1024:.1f}/{cap / 1024:.0f} GB"
+        parts.append(gpu)
+        tip.append(f"GPU (inferensi): {s['gpu_pct']:.0f}%")
+        if s.get("nvdec_pct") is not None:
+            tip.append(f"Decoder video NVDEC: {s['nvdec_pct']:.0f}%")
+        if used is not None:
+            tip.append(f"VRAM terpakai (seluruh GPU): {used / 1024:.1f} GB"
+                       + (f" dari {cap / 1024:.0f} GB" if cap else ""))
+        # sysmon jatuh ke VRAM seluruh GPU bila proses ini tidak terbaca: jangan tampil dua kali
+        if s.get("vram_mb") is not None and (used is None or s["vram_mb"] < used - 1):
+            tip.append(f"VRAM aplikasi ini: {s['vram_mb'] / 1024:.1f} GB")
+        if s.get("gpu_watt") is not None:
+            tip.append(f"Daya GPU: {s['gpu_watt']:.0f} W")
+    return "  |  ".join(parts), "\n".join(tip)
+
 class LiveViewPage(QWidget):
     status_changed = pyqtSignal(str)               # baris status bawah
     online_changed = pyqtSignal(int)               # "● N kamera online"
@@ -61,7 +88,6 @@ class LiveViewPage(QWidget):
         self._vis_timer = QTimer(self, interval=500)
         self._vis_timer.timeout.connect(self._sync_visibility)
         self._vis_timer.start()
-        psutil.cpu_percent(None)                   # panggilan pertama selalu 0
         self._clock_timer = QTimer(self, interval=2000)
         self._clock_timer.timeout.connect(self._tick)
         self._clock_timer.start()
@@ -138,9 +164,10 @@ class LiveViewPage(QWidget):
         lay.addLayout(body, 1)
 
     def _tick(self) -> None:
-        """Jam + CPU PC di kanan atas; titik = kesehatan kamera yang berjalan."""
-        cpu = psutil.cpu_percent(None)
-        self.lbl_clock.setText(f"{datetime.now().astimezone():%b %d %H:%M}  |  CPU {cpu:.0f}%")
+        """Jam + CPU/GPU PC di kanan atas; titik = kesehatan kamera yang berjalan."""
+        text, tip = resource_text(self.manager.last_system)
+        self.lbl_clock.setText(f"{datetime.now().astimezone():%b %d %H:%M}  |  {text}")
+        self.lbl_clock.setToolTip(tip)
         running = [c for c in self.manager.cameras if self.manager.is_running(c)]
         bad = [c for c in running if self._errors.get(c) or
                (self._stats.get(c) or {}).get("state") in ("reconnecting", "connecting")]

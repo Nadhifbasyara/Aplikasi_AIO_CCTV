@@ -311,3 +311,16 @@ def test_kpi_event_count_is_per_range(writer):
     today = load_dashboard(writer.db_path, "c1", M(), [w], T0 - 3600, T0 + 86399)
     week = load_dashboard(writer.db_path, "c1", M(), [w], T0 - 7 * 86400, T0 + 86399)
     assert today[0]["count"] == 3 and week[0]["count"] == 6
+
+
+def test_live_resource_text_cpu_gpu():
+    """Bilah atas Live: CPU saja tanpa GPU; dengan GPU tampil persen + VRAM, rincian di tooltip."""
+    from aio_cctv.gui.pages.live_view import resource_text
+
+    assert resource_text({})[0] == "CPU –"
+    assert resource_text({"cpu_pct": 7.6, "gpu_pct": None})[0] == "CPU 8%"
+    text, tip = resource_text({"cpu_pct": 8, "gpu_pct": 45.2, "vram_total_mb": 3277,
+                               "vram_cap_mb": 8192, "nvdec_pct": 12, "gpu_watt": 61.4,
+                               "vram_mb": 1024, "ram_mb": 2048})
+    assert text == "CPU 8%  |  GPU 45%  ·  VRAM 3.2/8 GB"
+    assert "NVDEC: 12%" in tip and "Daya GPU: 61 W" in tip and "aplikasi ini: 1.0 GB" in tip
